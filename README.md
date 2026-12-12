@@ -60,9 +60,11 @@ template:
 | LocalAI Field / Env Var | Description |
 |---|---|
 | `parameters.model` / `ModelFile` | Path to the GGUF model file |
-| `context_size` (`INFERZERO_CTX`) | Context window in tokens (default `32768` when auto-managed/unset) |
+| `context_size` / `max_model_len` (`INFERZERO_CTX`) | Context window in tokens (default `32768` when auto-managed/unset) |
 | `batch` (`NBatch`) | Prompt chunk size (`eo.chunk`, auto when unset/managed) |
 | `draft_model` (`DraftModel`) | Separate MTP/drafter GGUF (`--mtp-model`, implies `--mtp`) |
+| `low_vram` (`LowVRAM`) | Disables resident decoded W8 weight copies (`--budget 0`) to save VRAM |
+| `flash_attention` (`FlashAttention`) | Set to `off`/`false`/`0` to disable XMX flash attention (`ARC_ATTN_FX=0`) |
 | `env` (`EnvVars`) | Per-model environment variables (e.g. `ARC_NO_XMX=1`, `INFERZERO_EXTRA_ARGS`) |
 | `options` / `INFERZERO_EXTRA_ARGS` | Extra flags passed to `EngineOptions` (see below) |
 

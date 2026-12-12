@@ -102,6 +102,8 @@ class InferZeroService final : public backend::Backend::Service {
     EngineOptions eo;
     if (req->contextsize() > 0 && req->autocontexttarget() == 0) {
       eo.ctx = req->contextsize();
+    } else if (req->maxmodellen() > 0) {
+      eo.ctx = req->maxmodellen();
     } else if (const char* env_ctx = std::getenv("INFERZERO_CTX")) {
       try {
         int parsed = std::stoi(env_ctx);
@@ -115,6 +117,18 @@ class InferZeroService final : public backend::Backend::Service {
 
     if (req->nbatch() > 0 && !req->batchmanaged()) {
       eo.chunk = req->nbatch();
+    }
+
+    if (req->lowvram()) {
+      eo.w8_budget_gb = 0.0;
+      eo.w8_budget_set = true;
+    }
+
+    if (!req->flashattention().empty()) {
+      const std::string& fa = req->flashattention();
+      if (fa == "0" || fa == "false" || fa == "off" || fa == "disabled") {
+        setenv("ARC_ATTN_FX", "0", 1);
+      }
     }
 
     if (!req->draftmodel().empty()) {
@@ -162,6 +176,17 @@ class InferZeroService final : public backend::Backend::Service {
       else if (a == "--copy-draft") eo.copy_draft = true;
       else if (a == "--fast" || a == "fast") eo.fn_precise = 0;
       else if (a == "--attn-f32") eo.attn_int8 = false;
+      else if (a == "--no-stream") eo.stream_experts = false;
+      else if (a == "--budget") { eo.w8_budget_gb = std::atof(next_val().c_str()); eo.w8_budget_set = true; }
+      else if (a == "--expert-cache-gb") eo.expert_cache_gb = std::atof(next_val().c_str());
+      else if (a == "--expert-cache-pct") eo.expert_cache_pct = std::atof(next_val().c_str());
+      else if (a == "--expert-ram-gb") eo.expert_ram_gb = std::atof(next_val().c_str());
+      else if (a == "--npu") {
+        std::string v = next_val();
+        if (v == "off" || v == "0") eo.npu = 0;
+        else if (v == "on" || v == "1") eo.npu = 1;
+        else if (v == "force" || v == "2") eo.npu = 2;
+      }
       else if (a == "--kernels") { std::string k = next_val(); if (!k.empty()) eo.kernel_dir = k; }
     }
 
