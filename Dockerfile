@@ -45,15 +45,18 @@ RUN git init inferzero \
     && git fetch --depth 1 origin "${INFERZERO_REF}" \
     && git checkout FETCH_HEAD
 
-# Generate C++ gRPC stubs and compile native inferzero-grpc binary
+# Generate C++ gRPC stubs in their own cached layer
 WORKDIR /build
-COPY backend.proto grpc_server.cpp ./
+COPY backend.proto ./
 RUN protoc -I. --cpp_out=. --grpc_out=. \
       --plugin=protoc-gen-grpc="$(which grpc_cpp_plugin)" \
       backend.proto \
     && g++ -std=c++20 -O2 -c backend.pb.cc -o backend.pb.o $(pkg-config --cflags grpc++ protobuf) \
-    && g++ -std=c++20 -O2 -c backend.grpc.pb.cc -o backend.grpc.pb.o $(pkg-config --cflags grpc++ protobuf) \
-    && g++ -std=c++20 -O2 -mavx2 -mfma -mf16c -fopenmp -rdynamic \
+    && g++ -std=c++20 -O2 -c backend.grpc.pb.cc -o backend.grpc.pb.o $(pkg-config --cflags grpc++ protobuf)
+
+# Compile native inferzero-grpc binary
+COPY grpc_server.cpp ./
+RUN g++ -std=c++20 -O2 -mavx2 -mfma -mf16c -fopenmp -rdynamic \
       -include /src/inferzero/src/cpu_check.h \
       -include /src/inferzero/src/log.h \
       -I/src/inferzero -I/src/inferzero/third_party -I. \

@@ -18,6 +18,7 @@
 #include <memory>
 #include <mutex>
 #include <set>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -72,6 +73,7 @@ class InferZeroService final : public backend::Backend::Service {
     engine_.reset();
     vocab_.reset();
     stop_ids_.clear();
+    cached_ids_.clear();
     result->set_success(true);
     result->set_message("Model unloaded");
     return grpc::Status::OK;
@@ -126,20 +128,43 @@ class InferZeroService final : public backend::Backend::Service {
       eo.kernel_dir = bundled_kernels.string();
     }
 
-    // Parse simple per-model options (e.g. "--mtp", "--fast")
+    // Parse per-model options (e.g. "--mtp", "--mtp-drafts 4", "--dflash /path", "--fast")
+    std::vector<std::string> opt_tokens;
     for (const auto& opt : req->options()) {
-      if (opt == "--mtp" || opt == "mtp") eo.mtp = true;
-      if (opt == "--fast" || opt == "fast") eo.fn_precise = 0;
-      if (opt == "--attn-f32") eo.attn_int8 = false;
+      std::istringstream iss(opt);
+      std::string tok;
+      while (iss >> tok) opt_tokens.push_back(tok);
+    }
+    if (const char* extra = std::getenv("INFERZERO_EXTRA_ARGS")) {
+      std::istringstream iss(extra);
+      std::string tok;
+      while (iss >> tok) opt_tokens.push_back(tok);
+    }
+    for (size_t i = 0; i < opt_tokens.size(); ++i) {
+      const std::string& a = opt_tokens[i];
+      auto next_val = [&]() -> std::string {
+        return (i + 1 < opt_tokens.size()) ? opt_tokens[++i] : "";
+      };
+      if (a == "--mtp" || a == "mtp") eo.mtp = true;
+      else if (a == "--mtp-drafts") { int v = std::atoi(next_val().c_str()); if (v > 0) eo.mtp_drafts = v; }
+      else if (a == "--mtp-model") { eo.mtp_model = next_val(); eo.mtp = true; }
+      else if (a == "--dflash") { eo.dflash = next_val(); eo.mtp = true; }
+      else if (a == "--no-dflash") eo.dflash.clear();
+      else if (a == "--dspark") eo.dspark = next_val();
+      else if (a == "--copy-draft") eo.copy_draft = true;
+      else if (a == "--fast" || a == "fast") eo.fn_precise = 0;
+      else if (a == "--attn-f32") eo.attn_int8 = false;
+      else if (a == "--kernels") { std::string k = next_val(); if (!k.empty()) eo.kernel_dir = k; }
     }
 
-    std::fprintf(stderr, "[inferzero-grpc] Loading model: %s (ctx=%d, chunk=%d, kernels=%s)\n",
-                 model_path.c_str(), eo.ctx, eo.chunk, eo.kernel_dir.c_str());
+    std::fprintf(stderr, "[inferzero-grpc] Loading model: %s (ctx=%d, chunk=%d, mtp=%d, kernels=%s)\n",
+                 model_path.c_str(), eo.ctx, eo.chunk, eo.mtp ? 1 : 0, eo.kernel_dir.c_str());
 
     try {
       engine_.reset();
       vocab_.reset();
       stop_ids_.clear();
+      cached_ids_.clear();
 
       GgufFile g(model_path);
       vocab_ = std::make_unique<Vocab>(g);
@@ -150,6 +175,9 @@ class InferZeroService final : public backend::Backend::Service {
       }
 
       engine_ = std::make_unique<Engine>(model_path, eo);
+      if (engine_->has_mtp) {
+        engine_->warm_up_once(vocab_->bos >= 0 ? vocab_->bos : 0, false);
+      }
     } catch (const std::exception& e) {
       engine_.reset();
       vocab_.reset();
@@ -169,6 +197,7 @@ class InferZeroService final : public backend::Backend::Service {
     std::string full_reasoning;
     int prompt_tokens = 0;
     int gen_tokens = 0;
+    int cached_tokens = 0;
 
     auto status = run_generation(
         ctx, *req,
@@ -177,13 +206,14 @@ class InferZeroService final : public backend::Backend::Service {
           full_reasoning += reasoning;
           return true;
         },
-        prompt_tokens, gen_tokens);
+        prompt_tokens, gen_tokens, cached_tokens);
 
     if (!status.ok()) return status;
 
     reply->set_message(full_content);
     reply->set_tokens(gen_tokens);
     reply->set_prompt_tokens(prompt_tokens);
+    reply->set_cached_tokens(cached_tokens);
     if (!full_content.empty() || !full_reasoning.empty()) {
       auto* delta = reply->add_chat_deltas();
       delta->set_content(full_content);
@@ -196,6 +226,7 @@ class InferZeroService final : public backend::Backend::Service {
                              grpc::ServerWriter<backend::Reply>* writer) override {
     int prompt_tokens = 0;
     int gen_tokens = 0;
+    int cached_tokens = 0;
 
     auto status = run_generation(
         ctx, *req,
@@ -208,7 +239,7 @@ class InferZeroService final : public backend::Backend::Service {
           delta->set_reasoning_content(reasoning);
           return writer->Write(chunk);
         },
-        prompt_tokens, gen_tokens);
+        prompt_tokens, gen_tokens, cached_tokens);
 
     if (!status.ok()) return status;
 
@@ -216,6 +247,7 @@ class InferZeroService final : public backend::Backend::Service {
     backend::Reply final_chunk;
     final_chunk.set_tokens(gen_tokens);
     final_chunk.set_prompt_tokens(prompt_tokens);
+    final_chunk.set_cached_tokens(cached_tokens);
     writer->Write(final_chunk);
     return grpc::Status::OK;
   }
@@ -246,7 +278,8 @@ class InferZeroService final : public backend::Backend::Service {
  private:
   template <typename EmitFn>
   grpc::Status run_generation(grpc::ServerContext* ctx, const backend::PredictOptions& req,
-                              EmitFn&& emit, int& out_prompt_tokens, int& out_gen_tokens) {
+                              EmitFn&& emit, int& out_prompt_tokens, int& out_gen_tokens,
+                              int& out_cached_tokens) {
     std::lock_guard<std::mutex> lock(mu_);
     if (!engine_ || !vocab_) {
       return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION, "No model is loaded");
@@ -263,6 +296,7 @@ class InferZeroService final : public backend::Backend::Service {
 
     out_prompt_tokens = static_cast<int>(prompt_ids.size());
     out_gen_tokens = 0;
+    out_cached_tokens = 0;
 
     SamplingParams sp;
     if (req.temperature() > 0.0f) sp.temperature = req.temperature();
@@ -281,52 +315,103 @@ class InferZeroService final : public backend::Backend::Service {
     std::vector<std::string> stop_prompts(req.stopprompts().begin(), req.stopprompts().end());
 
     try {
-      engine_->reset();
-      const std::vector<float>* logits =
-          &engine_->forward(prompt_ids.data(), static_cast<int>(prompt_ids.size()));
+      // Exact-prefix KV cache reuse across multi-turn conversations
+      const bool can_reuse =
+          !cached_ids_.empty() &&
+          engine_->pos == static_cast<int>(cached_ids_.size()) &&
+          prompt_ids.size() > cached_ids_.size() &&
+          std::equal(cached_ids_.begin(), cached_ids_.end(), prompt_ids.begin());
+
+      const std::vector<float>* logits = nullptr;
+      if (can_reuse) {
+        out_cached_tokens = static_cast<int>(cached_ids_.size());
+        const int suffix_len = static_cast<int>(prompt_ids.size() - cached_ids_.size());
+        std::fprintf(stderr, "[inferzero-grpc] KV cache hit: %d cached, %d new prompt tokens\n",
+                     out_cached_tokens, suffix_len);
+        logits = &engine_->forward(prompt_ids.data() + out_cached_tokens, suffix_len);
+      } else {
+        engine_->reset();
+        cached_ids_.clear();
+        logits = &engine_->forward(prompt_ids.data(), static_cast<int>(prompt_ids.size()));
+      }
 
       std::vector<int> recent = prompt_ids;
       std::string acc_text;
       bool in_think = false;
 
-      for (int step = 0; step < max_tokens; ++step) {
-        if (ctx && ctx->IsCancelled()) break;
-
-        int next_tok = sampler.sample(*logits, recent);
-        if (stop_ids_.count(next_tok)) break;
-
-        recent.push_back(next_tok);
+      auto emit_token = [&](int tok) -> bool {
+        if (stop_ids_.count(tok)) return false;
+        recent.push_back(tok);
         out_gen_tokens++;
 
-        std::string piece = vocab_->piece(next_tok);
+        std::string piece = vocab_->piece(tok);
         acc_text += piece;
 
-        // Check string stop prompts
-        bool hit_stop = false;
         for (const auto& s : stop_prompts) {
           if (!s.empty() && acc_text.size() >= s.size() &&
               acc_text.compare(acc_text.size() - s.size(), s.size(), s) == 0) {
-            hit_stop = true;
-            break;
+            return false;
           }
         }
-        if (hit_stop) break;
 
-        // Split <think>...</think> into reasoning_content vs content
         if (piece == "<think>") {
           in_think = true;
-        } else if (piece == "</think>") {
-          in_think = false;
-        } else if (!piece.empty()) {
-          bool ok = in_think ? emit(std::string(), piece) : emit(piece, std::string());
-          if (!ok) break;
+          return true;
         }
+        if (piece == "</think>") {
+          in_think = false;
+          return true;
+        }
+        if (!piece.empty()) {
+          return in_think ? emit(std::string(), piece) : emit(piece, std::string());
+        }
+        return true;
+      };
 
-        if (step + 1 < max_tokens) {
-          logits = &engine_->forward(&next_tok, 1);
+      if (engine_->has_mtp) {
+        const size_t V = static_cast<size_t>(engine_->hp.n_vocab);
+        int tok = sampler.sample(*logits, recent);
+        while (out_gen_tokens < max_tokens) {
+          if (ctx && ctx->IsCancelled()) break;
+          if (!emit_token(tok)) break;
+          if (out_gen_tokens >= max_tokens) break;
+
+          const std::vector<int> drafts = engine_->mtp_draft(tok, engine_->opt.mtp_drafts, &recent);
+          const auto& lv = engine_->verify(tok, drafts);
+
+          int acc = 0;
+          std::vector<float> row0(lv.begin(), lv.begin() + V);
+          int next = sampler.sample(row0, recent);
+          bool stop = false;
+          while (acc < static_cast<int>(drafts.size()) && next == drafts[acc]) {
+            if (!emit_token(next)) { stop = true; break; }
+            ++acc;
+            if (out_gen_tokens >= max_tokens) { stop = true; break; }
+            std::vector<float> row(lv.begin() + acc * V, lv.begin() + (acc + 1) * V);
+            next = sampler.sample(row, recent);
+          }
+          engine_->verify_done(acc);
+          if (stop) break;
+          tok = next;
+        }
+      } else {
+        for (int step = 0; step < max_tokens; ++step) {
+          if (ctx && ctx->IsCancelled()) break;
+          int next_tok = sampler.sample(*logits, recent);
+          if (!emit_token(next_tok)) break;
+          if (step + 1 < max_tokens) {
+            logits = &engine_->forward(&next_tok, 1);
+          }
         }
       }
+
+      if (engine_->pos == static_cast<int>(recent.size())) {
+        cached_ids_ = recent;
+      } else {
+        cached_ids_.clear();
+      }
     } catch (const std::exception& e) {
+      cached_ids_.clear();
       return grpc::Status(grpc::StatusCode::INTERNAL,
                           std::string("inferzero generation error: ") + e.what());
     }
@@ -339,6 +424,7 @@ class InferZeroService final : public backend::Backend::Service {
   std::unique_ptr<Vocab> vocab_;
   std::unique_ptr<Engine> engine_;
   std::set<int> stop_ids_;
+  std::vector<int> cached_ids_;
 };
 
 int main(int argc, char** argv) {
