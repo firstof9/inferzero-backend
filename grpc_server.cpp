@@ -118,8 +118,16 @@ class InferZeroService final : public backend::Backend::Service {
     }
 
     if (!req->draftmodel().empty()) {
+      std::string draft_path = req->draftmodel();
+      if (!fs::path(draft_path).is_absolute()) {
+        if (!req->modelpath().empty() && fs::exists(fs::path(req->modelpath()) / draft_path)) {
+          draft_path = (fs::path(req->modelpath()) / draft_path).string();
+        } else if (fs::exists(fs::path(model_path).parent_path() / draft_path)) {
+          draft_path = (fs::path(model_path).parent_path() / draft_path).string();
+        }
+      }
       eo.mtp = true;
-      eo.mtp_model = req->draftmodel();
+      eo.mtp_model = draft_path;
     }
 
     // Locate bundled OpenCL kernels relative to binary

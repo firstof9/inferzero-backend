@@ -44,6 +44,17 @@ options:
   - "--mtp"
 ```
 
+To use a separate MTP / drafter GGUF (`--mtp-model`), set `draft_model:` in your model YAML (this automatically enables `--mtp` and resolves relative paths against your models directory or the model's folder):
+```yaml
+name: qwen3.8-flash-next
+backend: inferzero-cpp
+parameters:
+  model: Qwen3.8-Flash-Next.gguf
+draft_model: mtp-Qwen3.8-Flash-Next-Q4_0.gguf
+template:
+  use_tokenizer_template: true
+```
+
 ## Supported `ModelOptions` & Flags
 
 | LocalAI Field / Env Var | Description |
