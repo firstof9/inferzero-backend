@@ -37,6 +37,27 @@ def _find_free_port() -> int:
         return int(s.getsockname()[1])
 
 
+def _resolve_model_file(name: str, model_dir: str) -> str:
+    """Resolve a model-relative path (model, mmproj, draft) against LocalAI's models directory.
+
+    LocalAI only accepts paths relative to its models directory in a model YAML and passes them
+    through unchanged, while serverz resolves relative paths against its own working directory.
+    """
+    if not name or Path(name).is_absolute() or not model_dir:
+        return name
+    candidate = Path(model_dir) / name
+    return str(candidate) if candidate.exists() else name
+
+
+def _is_bundled(serverz_bin: str) -> bool:
+    """True when serverz_bin is the serverz shipped inside this backend bundle."""
+    try:
+        bundle = Path(__file__).resolve().parent
+        return Path(serverz_bin).resolve().is_relative_to(bundle)
+    except (OSError, ValueError):
+        return False
+
+
 def _find_serverz() -> str:
     env_bin = os.environ.get("INFERZERO_BIN")
     if env_bin and Path(env_bin).is_file():
@@ -115,11 +136,8 @@ class InferZeroBackend(backend_pb2_grpc.BackendServicer):
         return backend_pb2.Result(message="Model unloaded", success=True)
 
     def LoadModel(self, request: backend_pb2.ModelOptions, context: grpc.ServicerContext) -> backend_pb2.Result:
-        model_path = request.ModelFile or request.Model
-        if model_path and not Path(model_path).is_absolute() and getattr(request, "ModelPath", ""):
-            candidate = Path(request.ModelPath) / model_path
-            if candidate.exists():
-                model_path = str(candidate)
+        model_dir = getattr(request, "ModelPath", "")
+        model_path = _resolve_model_file(request.ModelFile or request.Model, model_dir)
         if not model_path:
             return backend_pb2.Result(message="No model path provided in ModelOptions", success=False)
 
@@ -185,13 +203,15 @@ class InferZeroBackend(backend_pb2_grpc.BackendServicer):
             cmd.extend(shlex.split(extra_args))
 
         if getattr(request, "MMProj", "") and "--mmproj" not in cmd:
-            cmd.extend(["--mmproj", request.MMProj])
+            cmd.extend(["--mmproj", _resolve_model_file(request.MMProj, model_dir)])
 
         if getattr(request, "DraftModel", "") and "--mtp-model" not in cmd:
-            cmd.extend(["--mtp-model", request.DraftModel])
+            cmd.extend(["--mtp-model", _resolve_model_file(request.DraftModel, model_dir)])
 
-        # Point serverz at bundled OpenCL kernels if present
-        if "--kernels" not in cmd:
+        # Point the bundled serverz at the bundled OpenCL kernels. A custom INFERZERO_BIN
+        # uses its own kernels: forcing the bundled ones would mix kernel sources from a
+        # different inferzero build into that binary.
+        if "--kernels" not in cmd and _is_bundled(serverz_bin):
             bundled_kernels = Path(__file__).resolve().parent / "zero" / "kernels"
             if bundled_kernels.is_dir():
                 cmd.extend(["--kernels", str(bundled_kernels)])

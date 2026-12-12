@@ -54,6 +54,8 @@ RUN chmod +x protogen.sh run.sh \
     && for pat in \
         "/usr/lib/x86_64-linux-gnu/libOpenCL.so*" \
         "/usr/lib/x86_64-linux-gnu/libze_loader.so*" \
+        "/usr/lib/x86_64-linux-gnu/libze_tracing_layer.so*" \
+        "/usr/lib/x86_64-linux-gnu/libze_validation_layer.so*" \
         "/usr/lib/x86_64-linux-gnu/libze_intel_gpu.so*" \
         "/usr/lib/x86_64-linux-gnu/libigc*.so*" \
         "/usr/lib/x86_64-linux-gnu/libigdfcl*.so*" \

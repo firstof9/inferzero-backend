@@ -14,7 +14,8 @@ if [ -d "$CURDIR/lib" ]; then
   fi
 fi
 
-if [ -x "$CURDIR/bin/serverz" ]; then
+# Respect a user-supplied INFERZERO_BIN (e.g. a custom inferzero build); fall back to the bundled one.
+if [ -z "${INFERZERO_BIN:-}" ] && [ -x "$CURDIR/bin/serverz" ]; then
   export INFERZERO_BIN="$CURDIR/bin/serverz"
 fi
 
