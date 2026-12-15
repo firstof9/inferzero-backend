@@ -266,6 +266,16 @@ class InferZeroBackend(backend_pb2_grpc.BackendServicer):
                         pass
                 messages.append(entry)
             payload["messages"] = messages
+            if getattr(request, "Tools", ""):
+                try:
+                    payload["tools"] = json.loads(request.Tools)
+                except json.JSONDecodeError:
+                    logger.warning("Ignoring invalid JSON in PredictOptions.Tools")
+            if getattr(request, "ToolChoice", ""):
+                try:
+                    payload["tool_choice"] = json.loads(request.ToolChoice)
+                except json.JSONDecodeError:
+                    payload["tool_choice"] = request.ToolChoice
             endpoint = "/v1/chat/completions"
         else:
             payload["prompt"] = request.Prompt
@@ -292,6 +302,26 @@ class InferZeroBackend(backend_pb2_grpc.BackendServicer):
 
         return endpoint, payload
 
+    @staticmethod
+    def _parse_tool_call_deltas(raw_calls: list[dict[str, Any]] | None) -> list[backend_pb2.ToolCallDelta]:
+        out: list[backend_pb2.ToolCallDelta] = []
+        if not raw_calls:
+            return out
+        for i, tc in enumerate(raw_calls):
+            fn = tc.get("function") or {}
+            args = fn.get("arguments")
+            if isinstance(args, (dict, list)):
+                args = json.dumps(args)
+            out.append(
+                backend_pb2.ToolCallDelta(
+                    index=int(tc.get("index", i)),
+                    id=str(tc.get("id") or ""),
+                    name=str(fn.get("name") or ""),
+                    arguments=str(args or ""),
+                )
+            )
+        return out
+
     def Predict(self, request: backend_pb2.PredictOptions, context: grpc.ServicerContext) -> backend_pb2.Reply:
         base_url = self._base_url
         if not base_url:
@@ -299,10 +329,11 @@ class InferZeroBackend(backend_pb2_grpc.BackendServicer):
 
         endpoint, payload = self._build_payload(request, stream=False)
         logger.info(
-            "Predict -> %s (messages=%d, prompt_len=%d, max_tokens=%s)",
+            "Predict -> %s (messages=%d, prompt_len=%d, tools=%d, max_tokens=%s)",
             endpoint,
             len(request.Messages),
             len(request.Prompt),
+            len(payload.get("tools") or []),
             payload.get("max_tokens"),
         )
         try:
@@ -317,19 +348,23 @@ class InferZeroBackend(backend_pb2_grpc.BackendServicer):
 
         text = ""
         reasoning = ""
+        tool_calls: list[backend_pb2.ToolCallDelta] = []
         choices = data.get("choices") or []
         if choices:
             first = choices[0]
             if "message" in first and first["message"]:
                 text = first["message"].get("content") or ""
                 reasoning = first["message"].get("reasoning_content") or ""
+                tool_calls = self._parse_tool_call_deltas(first["message"].get("tool_calls"))
             else:
                 text = first.get("text") or ""
 
         usage = data.get("usage") or {}
         chat_deltas = []
-        if text or reasoning:
-            chat_deltas.append(backend_pb2.ChatDelta(content=text, reasoning_content=reasoning))
+        if text or reasoning or tool_calls:
+            chat_deltas.append(
+                backend_pb2.ChatDelta(content=text, reasoning_content=reasoning, tool_calls=tool_calls)
+            )
         return backend_pb2.Reply(
             message=text.encode("utf-8"),
             tokens=int(usage.get("completion_tokens") or 0),
@@ -348,16 +383,18 @@ class InferZeroBackend(backend_pb2_grpc.BackendServicer):
 
         endpoint, payload = self._build_payload(request, stream=True)
         logger.info(
-            "PredictStream -> %s (messages=%d, prompt_len=%d, max_tokens=%s)",
+            "PredictStream -> %s (messages=%d, prompt_len=%d, tools=%d, max_tokens=%s)",
             endpoint,
             len(request.Messages),
             len(request.Prompt),
+            len(payload.get("tools") or []),
             payload.get("max_tokens"),
         )
         try:
             chunks_yielded = 0
             content_chars = 0
             reasoning_chars = 0
+            tool_call_chunks = 0
             with self._client.stream("POST", f"{base_url}{endpoint}", json=payload) as resp:
                 if resp.status_code >= 400:
                     body = resp.read().decode("utf-8", errors="replace")
@@ -377,27 +414,35 @@ class InferZeroBackend(backend_pb2_grpc.BackendServicer):
                     choices = chunk.get("choices") or []
                     text = ""
                     reasoning = ""
+                    tool_calls: list[backend_pb2.ToolCallDelta] = []
                     if choices:
                         first = choices[0]
                         delta = first.get("delta") or {}
                         text = delta.get("content") or first.get("text") or ""
                         reasoning = delta.get("reasoning_content") or ""
+                        tool_calls = self._parse_tool_call_deltas(delta.get("tool_calls"))
 
                     usage = chunk.get("usage") or {}
-                    if text or reasoning or usage:
+                    if text or reasoning or tool_calls or usage:
                         chunks_yielded += 1
                         if chunks_yielded == 1:
                             logger.info(
-                                "PredictStream first chunk (content=%r, reasoning=%r)",
+                                "PredictStream first chunk (content=%r, reasoning=%r, tool_calls=%d)",
                                 text[:40],
                                 reasoning[:40],
+                                len(tool_calls),
                             )
                         content_chars += len(text)
                         reasoning_chars += len(reasoning)
+                        tool_call_chunks += len(tool_calls)
                         chat_deltas = []
-                        if text or reasoning:
+                        if text or reasoning or tool_calls:
                             chat_deltas.append(
-                                backend_pb2.ChatDelta(content=text, reasoning_content=reasoning)
+                                backend_pb2.ChatDelta(
+                                    content=text,
+                                    reasoning_content=reasoning,
+                                    tool_calls=tool_calls,
+                                )
                             )
                         yield backend_pb2.Reply(
                             message=text.encode("utf-8"),
@@ -406,10 +451,11 @@ class InferZeroBackend(backend_pb2_grpc.BackendServicer):
                             chat_deltas=chat_deltas,
                         )
             logger.info(
-                "PredictStream finished (chunks=%d, content_chars=%d, reasoning_chars=%d)",
+                "PredictStream finished (chunks=%d, content_chars=%d, reasoning_chars=%d, tool_call_chunks=%d)",
                 chunks_yielded,
                 content_chars,
                 reasoning_chars,
+                tool_call_chunks,
             )
         except Exception as exc:
             logger.exception("PredictStream failed")
