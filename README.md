@@ -148,6 +148,20 @@ INFERZERO_EXTRA_ARGS="--mtp --fit speed --npu on --slots 2"
 * `--whisper auto --whisper-device npu`: *(Optional)* Add this if you also use speech-to-text — it runs Whisper's encoder on the NPU while keeping the discrete Arc GPU focused on LLM inference.
 * **Docker passthrough:** Pass both `--device /dev/dri` (GPU) and `--device /dev/accel` (NPU) to the LocalAI container, and ensure the Intel Linux NPU driver (`libze_intel_npu`) is available.
 
+### Intel Arc Pro B50 (16 GB, Battlemage)
+
+Based on [rizagp/inferzero#124](https://github.com/rizagp/inferzero/issues/124) (Arc Pro B50 16 GB benchmarks & tuning):
+
+```bash
+# Maximize GPU expert cache (~10 GiB on 35B-A3B MoE) + speculative decoding
+INFERZERO_CTX="auto"
+INFERZERO_EXTRA_ARGS="--fit speed --mtp --slots 1"
+```
+
+* `--slots 1`: Keeps maximum VRAM for the GPU expert cache within the B50's ~14.6 GiB usable budget (add `--no-mmproj` if text-only to reclaim ~1+ GiB for additional expert slots; if using `--slots 2`, cap `context_size` to `65536`–`131072`).
+* **Leave `ARC_REPLAY` off (default):** Benchmarks in [#124](https://github.com/rizagp/inferzero/issues/124) showed command-list replay was ~5% slower on the B50 (`28.3` vs `30.0` tok/s), so upstream disabled it by default. Do not set `ARC_REPLAY=1` or `ARC_GEMM_SHARED=1`.
+* **Automatic B50 optimizations:** `inferzero` automatically enables 16-lane XMX prompt GEMMs with 2D block loads, XMX flash attention (`attn_fx`), copy-engine expert transfers, and unbuffered RAM-tier MoE streaming (`ARC_XBUF=1`).
+
 ## CLI Flags
 
 ### Backend Wrapper (`backend.py` / `run.sh`)
