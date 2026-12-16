@@ -137,6 +137,84 @@ class InferZeroBackend(backend_pb2_grpc.BackendServicer):
             self._stop_server_locked()
         return backend_pb2.Result(message="Model unloaded", success=True)
 
+    # llama.cpp -> serverz flag translation table
+    _LLAMA_TO_SERVERZ_VALUE: dict[str, str] = {
+        "--ctx-size": "--ctx",
+        "--batch-size": "--chunk",
+        "-b": "--chunk",
+        "--parallel": "--slots",
+        "-np": "--slots",
+        "--model-draft": "--mtp-model",
+        "-md": "--mtp-model",
+        "--draft-max": "--mtp-drafts",
+        "--reasoning-budget": "--think-budget",
+    }
+
+    # llama.cpp-only flags to drop safely with a warning (value-taking vs boolean)
+    _LLAMA_IGNORE_WITH_VALUE: set[str] = {
+        "--n-gpu-layers", "-ngl", "--threads", "-t", "--threads-batch", "-tb",
+        "--ubatch-size", "-ub", "--cache-type-k", "-ctk", "--cache-type-v", "-ctv",
+        "--rope-scaling", "--rope-freq-base", "--rope-freq-scale",
+        "--main-gpu", "-mg", "--chat-template", "--chat-template-file",
+        "--flash-attn", "-fa", "--reasoning-format", "--slot-save-path",
+    }
+    _LLAMA_IGNORE_BOOL: set[str] = {
+        "--jinja", "--mlock", "--no-mmap", "--mmap", "--cont-batching", "-cb",
+        "--no-cont-batching", "--metrics", "--swa-full", "--no-kv-offload", "-nkvo",
+        "--kv-unified", "--no-warmup", "--embeddings", "--embedding", "--reranking",
+    }
+
+    @classmethod
+    def _translate_options(cls, raw_tokens: list[str], env: dict[str, str]) -> list[str]:
+        """Translate common llama.cpp CLI flags to serverz equivalents and drop unsupported ones."""
+        out: list[str] = []
+        i = 0
+        while i < len(raw_tokens):
+            tok = raw_tokens[i]
+            # Normalize --flag=value into (--flag, value)
+            if tok.startswith("-") and "=" in tok:
+                k, v = tok.split("=", 1)
+                raw_tokens = raw_tokens[:i] + [k, v] + raw_tokens[i + 1 :]
+                tok = k
+
+            if tok in cls._LLAMA_TO_SERVERZ_VALUE:
+                mapped = cls._LLAMA_TO_SERVERZ_VALUE[tok]
+                if i + 1 < len(raw_tokens):
+                    out.extend([mapped, raw_tokens[i + 1]])
+                    logger.info("Translated llama.cpp flag %s -> %s %s", tok, mapped, raw_tokens[i + 1])
+                    i += 2
+                    continue
+                i += 1
+                continue
+
+            if tok in ("--split-mode", "-sm") and i + 1 < len(raw_tokens):
+                mode = raw_tokens[i + 1].lower()
+                mapped_mode = "layer" if mode == "layer" else "tensor"
+                out.extend(["--split", mapped_mode])
+                logger.info("Translated llama.cpp flag %s %s -> --split %s", tok, mode, mapped_mode)
+                i += 2
+                continue
+
+            if tok in cls._LLAMA_IGNORE_WITH_VALUE:
+                if tok in ("--flash-attn", "-fa") and i + 1 < len(raw_tokens):
+                    val = raw_tokens[i + 1].lower()
+                    if val in ("off", "false", "0", "disabled"):
+                        env["ARC_ATTN_FX"] = "0"
+                        logger.info("Translated %s %s -> ARC_ATTN_FX=0", tok, val)
+                else:
+                    logger.warning("Ignoring unsupported llama.cpp flag: %s", tok)
+                i += 2 if (i + 1 < len(raw_tokens) and not raw_tokens[i + 1].startswith("-")) else 1
+                continue
+
+            if tok in cls._LLAMA_IGNORE_BOOL:
+                logger.warning("Ignoring unsupported llama.cpp flag: %s", tok)
+                i += 1
+                continue
+
+            out.append(tok)
+            i += 1
+        return out
+
     def LoadModel(self, request: backend_pb2.ModelOptions, context: grpc.ServicerContext) -> backend_pb2.Result:
         model_dir = getattr(request, "ModelPath", "")
         model_path = _resolve_model_file(request.ModelFile or request.Model, model_dir)
@@ -169,11 +247,20 @@ class InferZeroBackend(backend_pb2_grpc.BackendServicer):
         # Only force explicit ContextSize when LocalAI didn't auto-guess it
         if request.ContextSize and request.ContextSize > 0 and not getattr(request, "AutoContextTarget", 0):
             cmd.extend(["--ctx", str(request.ContextSize)])
+        elif getattr(request, "MaxModelLen", 0) > 0:
+            cmd.extend(["--ctx", str(request.MaxModelLen)])
         else:
             cmd.extend(["--ctx", env.get("INFERZERO_CTX", "auto")])
 
         if request.NBatch and request.NBatch > 0 and not getattr(request, "BatchManaged", False):
             cmd.extend(["--chunk", str(request.NBatch)])
+
+        if getattr(request, "LowVRAM", False):
+            cmd.extend(["--budget", "0"])
+
+        if getattr(request, "FlashAttention", ""):
+            if request.FlashAttention.lower() in ("0", "false", "off", "disabled"):
+                env["ARC_ATTN_FX"] = "0"
 
         if getattr(request, "TensorParallelSize", 0) > 1:
             cmd.extend(["--gpus", str(request.TensorParallelSize)])
@@ -181,23 +268,25 @@ class InferZeroBackend(backend_pb2_grpc.BackendServicer):
         if getattr(request, "TensorSplit", ""):
             cmd.extend(["--tensor-split", request.TensorSplit])
 
-        # Per-model LocalAI `options:` (supports "--mtp", "--fit speed", or "fit:speed")
+        # Per-model LocalAI `options:` (supports "--mtp", "--fit speed", "fit:speed", and llama.cpp aliases)
+        raw_opt_tokens: list[str] = []
         for opt in getattr(request, "Options", []) or []:
             opt = opt.strip()
             if not opt:
                 continue
             if opt.startswith("-"):
-                cmd.extend(shlex.split(opt))
+                raw_opt_tokens.extend(shlex.split(opt))
             elif ":" in opt:
                 k, v = opt.split(":", 1)
                 flag = f"--{k.strip().lstrip('-')}"
                 val = v.strip()
                 if val.lower() in ("true", "1", ""):
-                    cmd.append(flag)
+                    raw_opt_tokens.append(flag)
                 elif val.lower() not in ("false", "0"):
-                    cmd.extend([flag, val])
+                    raw_opt_tokens.extend([flag, val])
             else:
-                cmd.append(f"--{opt}")
+                raw_opt_tokens.append(f"--{opt}")
+        cmd.extend(self._translate_options(raw_opt_tokens, env))
 
         # Optional env-driven flags (e.g. INFERZERO_EXTRA_ARGS="--mtp --slots 2")
         extra_args = env.get("INFERZERO_EXTRA_ARGS", "").strip()
