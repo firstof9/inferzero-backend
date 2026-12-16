@@ -4,9 +4,9 @@ A LocalAI gRPC backend that wraps [inferzero](https://github.com/rizagp/inferzer
 
 ## How It Works
 
-This backend implements LocalAI's `backend.proto` gRPC contract in Python (`backend.py`) and manages an `inferzero` `serverz` subprocess:
-- `LoadModel`: launches `serverz` on a local ephemeral port with the requested GGUF model and waits for readiness.
-- `Predict` / `PredictStream`: proxies chat (`/v1/chat/completions`) and completion (`/v1/completions`) requests to `serverz`, including SSE streaming and token usage reporting.
+This backend implements LocalAI's `backend.proto` gRPC contract in Python (`backend.py`) and manages an `inferzero` `serverz` subprocess (`--no-webui`):
+- `LoadModel`: launches `serverz` on a local ephemeral port with the requested GGUF model, auto-maps LocalAI `ModelOptions` (including `llama.cpp` flag translation), and waits for readiness.
+- `Predict` / `PredictStream`: proxies chat (`/v1/chat/completions`) and completion (`/v1/completions`) requests to `serverz`, with SSE streaming, reasoning/thinking (`ChatDelta.reasoning_content`), tool calling (`Tools`/`ToolChoice` -> `ToolCallDelta`), vision (`Images` -> `image_url`), logprobs, and `cached_tokens` reporting.
 - `AudioTranscription`: proxies audio files to `serverz`'s `/v1/audio/transcriptions` endpoint.
 - `Free`: gracefully terminates the `serverz` subprocess.
 
@@ -155,6 +155,24 @@ INFERZERO_EXTRA_ARGS="--mtp --fit speed --npu on --slots 2"
 | Flag | Default | Description |
 |---|---|---|
 | `--addr` | `localhost:50051` | gRPC listen address (`host:port` or `unix:///path`) |
+
+### `llama.cpp` Flag Translation
+
+When switching an existing LocalAI `llama-cpp` model YAML to `backend: inferzero`, `backend.py` automatically translates common `llama.cpp` flags to `serverz` equivalents and safely ignores unsupported `llama.cpp`-only flags (logging a warning instead of failing):
+
+| `llama.cpp` / LocalAI Flag | `serverz` Equivalent |
+|---|---|
+| `--ctx-size N` | `--ctx N` |
+| `--batch-size N` / `-b N` | `--chunk N` |
+| `--parallel N` / `-np N` | `--slots N` |
+| `--model-draft FILE` / `-md FILE` | `--mtp-model FILE` |
+| `--draft-max N` | `--mtp-drafts N` |
+| `--reasoning-budget N` | `--think-budget N` |
+| `--split-mode layer\|row` / `-sm` | `--split layer\|tensor` |
+| `--flash-attn off\|false\|0` / `flash_attention: off` | `ARC_ATTN_FX=0` |
+| `low_vram: true` | `--budget 0` |
+
+Unsupported `llama.cpp`-only flags (`--n-gpu-layers`/`-ngl`, `--threads`/`-t`, `--cache-type-k`/`-v`, `--jinja`, `--mlock`, `--no-mmap`, `--cont-batching`, `--swa-full`, etc.) are ignored with a warning.
 
 ### `serverz` Flags (pass via `INFERZERO_EXTRA_ARGS`)
 
