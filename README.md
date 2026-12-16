@@ -103,16 +103,18 @@ options:
 | `GRPC_WORKERS` | `10` | Thread pool size for the gRPC server |
 | `LOG_LEVEL` | `INFO` | Python logging level |
 
-## Example Configurations (`INFERZERO_EXTRA_ARGS`)
+## Example Configurations (LocalAI Model YAML)
 
 ### Intel Core Ultra 7 255H (Arc 140T iGPU + AI Boost NPU)
 
 Arrow Lake-H's integrated Arc 140T GPU shares system RAM and pairs with the built-in Intel AI Boost NPU.
 
-```bash
+```yaml
 # Balanced speed & context, speculative decoding, plus NPU prompt assist
-INFERZERO_CTX="auto"
-INFERZERO_EXTRA_ARGS="--mtp --fit auto --npu on"
+options:
+  - "--mtp"
+  - "--fit auto"
+  - "--npu on"
 ```
 
 * `--mtp`: Enables speculative decoding (MTP / DFlash2) for significantly faster token generation.
@@ -123,10 +125,13 @@ INFERZERO_EXTRA_ARGS="--mtp --fit auto --npu on"
 
 When a discrete Arc GPU is installed, `inferzero` targets the discrete card's dedicated VRAM (and automatically uses free system RAM to cache SSD-streamed MoE experts).
 
-```bash
+```yaml
 # Prioritize VRAM speed, speculative decoding, 2 concurrent slots, keep NPU off
-INFERZERO_CTX="auto"
-INFERZERO_EXTRA_ARGS="--mtp --fit speed --npu off --slots 2"
+options:
+  - "--mtp"
+  - "--fit speed"
+  - "--npu off"
+  - "--slots 2"
 ```
 
 * `--fit speed`: Keeps decoded weights resident in VRAM whenever they fit (avoiding PCIe spills). If you are loading a dense model that barely fits or exceeds VRAM, switch to `--fit weights` to spill part of the weights to host RAM over PCIe.
@@ -138,10 +143,13 @@ INFERZERO_EXTRA_ARGS="--mtp --fit speed --npu off --slots 2"
 
 You can run LLM inference on the discrete Arc GPU while also putting the built-in Intel AI Boost NPU to work (either assisting with prompt chunks or offloading Whisper speech-to-text encoding).
 
-```bash
+```yaml
 # LLM on discrete Arc GPU + NPU prompt assist (and optional NPU Whisper encoder)
-INFERZERO_CTX="auto"
-INFERZERO_EXTRA_ARGS="--mtp --fit speed --npu on --slots 2"
+options:
+  - "--mtp"
+  - "--fit speed"
+  - "--npu on"
+  - "--slots 2"
 ```
 
 * `--npu on`: Offloads part of prompt chunks to the Intel AI Boost NPU alongside the discrete GPU on supported models (use `--npu force` to enable it on all models).
@@ -152,10 +160,13 @@ INFERZERO_EXTRA_ARGS="--mtp --fit speed --npu on --slots 2"
 
 Based on [rizagp/inferzero#124](https://github.com/rizagp/inferzero/issues/124) (Arc Pro B50 16 GB benchmarks & tuning):
 
-```bash
+```yaml
 # Maximize GPU expert cache (~10 GiB on 35B-A3B MoE) + speculative decoding
-INFERZERO_CTX="auto"
-INFERZERO_EXTRA_ARGS="--fit speed --mtp --slots 1"
+options:
+  - "--fit speed"
+  - "--mtp"
+  - "--slots 1"
+  # - "--no-mmproj"  # uncomment if text-only to give ~1+ GiB VRAM back to experts
 ```
 
 * `--slots 1`: Keeps maximum VRAM for the GPU expert cache within the B50's ~14.6 GiB usable budget (add `--no-mmproj` if text-only to reclaim ~1+ GiB for additional expert slots; if using `--slots 2`, cap `context_size` to `65536`–`131072`).
