@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import logging
+import mimetypes
 import os
 import shlex
 import signal
@@ -244,6 +246,19 @@ class InferZeroBackend(backend_pb2_grpc.BackendServicer):
     # Prediction helpers
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _format_image_url(img: str) -> str:
+        img = img.strip()
+        if img.startswith(("data:", "http://", "https://")):
+            return img
+        p = Path(img)
+        if p.is_file():
+            mime, _ = mimetypes.guess_type(str(p))
+            b64 = base64.b64encode(p.read_bytes()).decode("ascii")
+            return f"data:{mime or 'image/png'};base64,{b64}"
+        # Assume raw base64 image data
+        return f"data:image/png;base64,{img}"
+
     def _build_payload(self, request: backend_pb2.PredictOptions, stream: bool) -> tuple[str, dict[str, Any]]:
         use_chat = len(request.Messages) > 0
         payload: dict[str, Any] = {
@@ -259,12 +274,31 @@ class InferZeroBackend(backend_pb2_grpc.BackendServicer):
                     entry["name"] = msg.name
                 if msg.tool_call_id:
                     entry["tool_call_id"] = msg.tool_call_id
+                if getattr(msg, "reasoning_content", ""):
+                    entry["reasoning_content"] = msg.reasoning_content
                 if msg.tool_calls:
                     try:
                         entry["tool_calls"] = json.loads(msg.tool_calls)
                     except json.JSONDecodeError:
                         pass
                 messages.append(entry)
+
+            # Attach multimodal images to the last user message
+            images = list(getattr(request, "Images", []) or [])
+            if images:
+                target_idx = next(
+                    (i for i in range(len(messages) - 1, -1, -1) if messages[i].get("role") == "user"),
+                    len(messages) - 1,
+                )
+                if target_idx >= 0:
+                    existing = messages[target_idx].get("content") or ""
+                    parts: list[dict[str, Any]] = []
+                    if existing:
+                        parts.append({"type": "text", "text": existing})
+                    for img in images:
+                        parts.append({"type": "image_url", "image_url": {"url": self._format_image_url(img)}})
+                    messages[target_idx]["content"] = parts
+
             payload["messages"] = messages
             if getattr(request, "Tools", ""):
                 try:
@@ -289,12 +323,25 @@ class InferZeroBackend(backend_pb2_grpc.BackendServicer):
             payload["top_p"] = request.TopP
         if request.TopK > 0:
             payload["top_k"] = request.TopK
+        if getattr(request, "MinP", 0.0) > 0:
+            payload["min_p"] = request.MinP
         if request.Penalty > 0:
             payload["repeat_penalty"] = request.Penalty
+        if request.Repeat > 0:
+            payload["repeat_last_n"] = request.Repeat
         if request.PresencePenalty != 0:
             payload["presence_penalty"] = request.PresencePenalty
         if request.FrequencyPenalty != 0:
             payload["frequency_penalty"] = request.FrequencyPenalty
+        if getattr(request, "LogitBias", ""):
+            try:
+                payload["logit_bias"] = json.loads(request.LogitBias)
+            except json.JSONDecodeError:
+                logger.warning("Ignoring invalid JSON in PredictOptions.LogitBias")
+        top_lp = getattr(request, "TopLogprobs", 0) or getattr(request, "Logprobs", 0)
+        if top_lp > 0:
+            payload["logprobs"] = True
+            payload["top_logprobs"] = top_lp
         if request.Seed and request.Seed >= 0:
             payload["seed"] = request.Seed
         if request.StopPrompts:
@@ -349,6 +396,7 @@ class InferZeroBackend(backend_pb2_grpc.BackendServicer):
         text = ""
         reasoning = ""
         tool_calls: list[backend_pb2.ToolCallDelta] = []
+        logprobs_bytes = b""
         choices = data.get("choices") or []
         if choices:
             first = choices[0]
@@ -358,8 +406,11 @@ class InferZeroBackend(backend_pb2_grpc.BackendServicer):
                 tool_calls = self._parse_tool_call_deltas(first["message"].get("tool_calls"))
             else:
                 text = first.get("text") or ""
+            if first.get("logprobs"):
+                logprobs_bytes = json.dumps(first["logprobs"]).encode("utf-8")
 
         usage = data.get("usage") or {}
+        cached_tokens = int((usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0)
         chat_deltas = []
         if text or reasoning or tool_calls:
             chat_deltas.append(
@@ -369,6 +420,8 @@ class InferZeroBackend(backend_pb2_grpc.BackendServicer):
             message=text.encode("utf-8"),
             tokens=int(usage.get("completion_tokens") or 0),
             prompt_tokens=int(usage.get("prompt_tokens") or 0),
+            cached_tokens=cached_tokens,
+            logprobs=logprobs_bytes,
             chat_deltas=chat_deltas,
         )
 
@@ -415,15 +468,19 @@ class InferZeroBackend(backend_pb2_grpc.BackendServicer):
                     text = ""
                     reasoning = ""
                     tool_calls: list[backend_pb2.ToolCallDelta] = []
+                    logprobs_bytes = b""
                     if choices:
                         first = choices[0]
                         delta = first.get("delta") or {}
                         text = delta.get("content") or first.get("text") or ""
                         reasoning = delta.get("reasoning_content") or ""
                         tool_calls = self._parse_tool_call_deltas(delta.get("tool_calls"))
+                        if first.get("logprobs"):
+                            logprobs_bytes = json.dumps(first["logprobs"]).encode("utf-8")
 
                     usage = chunk.get("usage") or {}
-                    if text or reasoning or tool_calls or usage:
+                    cached_tokens = int((usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0)
+                    if text or reasoning or tool_calls or logprobs_bytes or usage:
                         chunks_yielded += 1
                         if chunks_yielded == 1:
                             logger.info(
@@ -448,6 +505,8 @@ class InferZeroBackend(backend_pb2_grpc.BackendServicer):
                             message=text.encode("utf-8"),
                             tokens=int(usage.get("completion_tokens") or 0),
                             prompt_tokens=int(usage.get("prompt_tokens") or 0),
+                            cached_tokens=cached_tokens,
+                            logprobs=logprobs_bytes,
                             chat_deltas=chat_deltas,
                         )
             logger.info(
