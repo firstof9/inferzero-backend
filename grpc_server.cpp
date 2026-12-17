@@ -67,6 +67,14 @@ class InferZeroService final : public backend::Backend::Service {
     return grpc::Status::OK;
   }
 
+  grpc::Status Status(grpc::ServerContext*, const backend::HealthMessage*,
+                      backend::StatusResponse* resp) override {
+    std::lock_guard<std::mutex> lock(mu_);
+    resp->set_state(engine_ ? backend::StatusResponse::READY
+                            : backend::StatusResponse::UNINITIALIZED);
+    return grpc::Status::OK;
+  }
+
   grpc::Status Free(grpc::ServerContext*, const backend::HealthMessage*,
                     backend::Result* result) override {
     std::lock_guard<std::mutex> lock(mu_);
@@ -168,8 +176,14 @@ class InferZeroService final : public backend::Backend::Service {
         return (i + 1 < opt_tokens.size()) ? opt_tokens[++i] : "";
       };
       if (a == "--mtp" || a == "mtp") eo.mtp = true;
-      else if (a == "--mtp-drafts") { int v = std::atoi(next_val().c_str()); if (v > 0) eo.mtp_drafts = v; }
-      else if (a == "--mtp-model") { eo.mtp_model = next_val(); eo.mtp = true; }
+      else if (a == "--ctx-size" || a == "--ctx" || a == "-c") { int v = std::atoi(next_val().c_str()); if (v > 0) eo.ctx = v; }
+      else if (a == "--batch-size" || a == "-b" || a == "--chunk") { int v = std::atoi(next_val().c_str()); if (v > 0) eo.chunk = v; }
+      else if (a == "--mtp-drafts" || a == "--draft-max") { int v = std::atoi(next_val().c_str()); if (v > 0) eo.mtp_drafts = v; }
+      else if (a == "--mtp-model" || a == "--model-draft" || a == "-md") { eo.mtp_model = next_val(); eo.mtp = true; }
+      else if (a == "--flash-attn" || a == "-fa") {
+        std::string v = next_val();
+        if (v == "off" || v == "false" || v == "0" || v == "disabled") setenv("ARC_ATTN_FX", "0", 1);
+      }
       else if (a == "--dflash") { eo.dflash = next_val(); eo.mtp = true; }
       else if (a == "--no-dflash") eo.dflash.clear();
       else if (a == "--dspark") eo.dspark = next_val();
@@ -231,6 +245,8 @@ class InferZeroService final : public backend::Backend::Service {
     int prompt_tokens = 0;
     int gen_tokens = 0;
     int cached_tokens = 0;
+    double prompt_s = 0.0;
+    double gen_s = 0.0;
 
     auto status = run_generation(
         ctx, *req,
@@ -239,7 +255,7 @@ class InferZeroService final : public backend::Backend::Service {
           full_reasoning += reasoning;
           return true;
         },
-        prompt_tokens, gen_tokens, cached_tokens);
+        prompt_tokens, gen_tokens, cached_tokens, prompt_s, gen_s);
 
     if (!status.ok()) return status;
 
@@ -247,6 +263,8 @@ class InferZeroService final : public backend::Backend::Service {
     reply->set_tokens(gen_tokens);
     reply->set_prompt_tokens(prompt_tokens);
     reply->set_cached_tokens(cached_tokens);
+    reply->set_timing_prompt_processing(prompt_s);
+    reply->set_timing_token_generation(gen_s);
     if (!full_content.empty() || !full_reasoning.empty()) {
       auto* delta = reply->add_chat_deltas();
       delta->set_content(full_content);
@@ -260,6 +278,8 @@ class InferZeroService final : public backend::Backend::Service {
     int prompt_tokens = 0;
     int gen_tokens = 0;
     int cached_tokens = 0;
+    double prompt_s = 0.0;
+    double gen_s = 0.0;
 
     auto status = run_generation(
         ctx, *req,
@@ -272,15 +292,17 @@ class InferZeroService final : public backend::Backend::Service {
           delta->set_reasoning_content(reasoning);
           return writer->Write(chunk);
         },
-        prompt_tokens, gen_tokens, cached_tokens);
+        prompt_tokens, gen_tokens, cached_tokens, prompt_s, gen_s);
 
     if (!status.ok()) return status;
 
-    // Final usage summary chunk
+    // Final usage & timing summary chunk
     backend::Reply final_chunk;
     final_chunk.set_tokens(gen_tokens);
     final_chunk.set_prompt_tokens(prompt_tokens);
     final_chunk.set_cached_tokens(cached_tokens);
+    final_chunk.set_timing_prompt_processing(prompt_s);
+    final_chunk.set_timing_token_generation(gen_s);
     writer->Write(final_chunk);
     return grpc::Status::OK;
   }
@@ -312,7 +334,7 @@ class InferZeroService final : public backend::Backend::Service {
   template <typename EmitFn>
   grpc::Status run_generation(grpc::ServerContext* ctx, const backend::PredictOptions& req,
                               EmitFn&& emit, int& out_prompt_tokens, int& out_gen_tokens,
-                              int& out_cached_tokens) {
+                              int& out_cached_tokens, double& out_prompt_s, double& out_gen_s) {
     std::lock_guard<std::mutex> lock(mu_);
     if (!engine_ || !vocab_) {
       return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION, "No model is loaded");
@@ -330,12 +352,16 @@ class InferZeroService final : public backend::Backend::Service {
     out_prompt_tokens = static_cast<int>(prompt_ids.size());
     out_gen_tokens = 0;
     out_cached_tokens = 0;
+    out_prompt_s = 0.0;
+    out_gen_s = 0.0;
 
     SamplingParams sp;
     if (req.temperature() > 0.0f) sp.temperature = req.temperature();
     if (req.topp() > 0.0f) sp.top_p = req.topp();
     if (req.topk() > 0) sp.top_k = req.topk();
+    if (req.minp() > 0.0f) sp.min_p = req.minp();
     if (req.penalty() > 0.0f) sp.repeat_penalty = req.penalty();
+    if (req.repeat() > 0) sp.repeat_last_n = req.repeat();
     if (req.presencepenalty() != 0.0f) sp.presence_penalty = req.presencepenalty();
     if (req.frequencypenalty() != 0.0f) sp.frequency_penalty = req.frequencypenalty();
     if (req.seed() >= 0) {
@@ -348,6 +374,7 @@ class InferZeroService final : public backend::Backend::Service {
     std::vector<std::string> stop_prompts(req.stopprompts().begin(), req.stopprompts().end());
 
     try {
+      const auto t_prefill_start = std::chrono::steady_clock::now();
       // Exact-prefix KV cache reuse across multi-turn conversations
       const bool can_reuse =
           !cached_ids_.empty() &&
@@ -367,6 +394,8 @@ class InferZeroService final : public backend::Backend::Service {
         cached_ids_.clear();
         logits = &engine_->forward(prompt_ids.data(), static_cast<int>(prompt_ids.size()));
       }
+      const auto t_gen_start = std::chrono::steady_clock::now();
+      out_prompt_s = std::chrono::duration<double>(t_gen_start - t_prefill_start).count();
 
       std::vector<int> recent = prompt_ids;
       std::string acc_text;
@@ -437,6 +466,8 @@ class InferZeroService final : public backend::Backend::Service {
           }
         }
       }
+
+      out_gen_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_gen_start).count();
 
       if (engine_->pos == static_cast<int>(recent.size())) {
         cached_ids_ = recent;
