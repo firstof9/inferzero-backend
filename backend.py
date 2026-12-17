@@ -458,6 +458,9 @@ class InferZeroBackend(backend_pb2_grpc.BackendServicer):
             )
         return out
 
+    def _make_request_client(self) -> httpx.Client:
+        return httpx.Client(timeout=httpx.Timeout(connect=10.0, read=600.0, write=60.0, pool=10.0))
+
     def Predict(self, request: backend_pb2.PredictOptions, context: grpc.ServicerContext) -> backend_pb2.Reply:
         base_url = self._base_url
         if not base_url:
@@ -472,15 +475,30 @@ class InferZeroBackend(backend_pb2_grpc.BackendServicer):
             len(payload.get("tools") or []),
             payload.get("max_tokens"),
         )
+        cancelled = threading.Event()
+        req_client = self._make_request_client()
+
+        def _on_cancel() -> None:
+            if not context.is_active():
+                cancelled.set()
+                logger.info("Predict cancelled by client; closing serverz connection")
+                req_client.close()
+
+        context.add_callback(_on_cancel)
         try:
-            resp = self._client.post(f"{base_url}{endpoint}", json=payload)
+            resp = req_client.post(f"{base_url}{endpoint}", json=payload)
             if resp.status_code >= 400:
                 logger.error("serverz %s returned %d: %s", endpoint, resp.status_code, resp.text)
             resp.raise_for_status()
             data = resp.json()
         except Exception as exc:
+            if cancelled.is_set() or not context.is_active():
+                logger.info("Predict aborted cleanly on client disconnect")
+                return backend_pb2.Reply()
             logger.exception("Predict failed")
             context.abort(grpc.StatusCode.INTERNAL, f"inferzero request failed: {exc}")
+        finally:
+            req_client.close()
 
         text = ""
         reasoning = ""
@@ -532,17 +550,30 @@ class InferZeroBackend(backend_pb2_grpc.BackendServicer):
             len(payload.get("tools") or []),
             payload.get("max_tokens"),
         )
+        cancelled = threading.Event()
+        req_client = self._make_request_client()
+
+        def _on_cancel() -> None:
+            if not context.is_active():
+                cancelled.set()
+                logger.info("PredictStream cancelled by client; closing serverz connection")
+                req_client.close()
+
+        context.add_callback(_on_cancel)
         try:
             chunks_yielded = 0
             content_chars = 0
             reasoning_chars = 0
             tool_call_chunks = 0
-            with self._client.stream("POST", f"{base_url}{endpoint}", json=payload) as resp:
+            with req_client.stream("POST", f"{base_url}{endpoint}", json=payload) as resp:
                 if resp.status_code >= 400:
                     body = resp.read().decode("utf-8", errors="replace")
                     logger.error("serverz %s returned %d: %s", endpoint, resp.status_code, body)
                 resp.raise_for_status()
                 for line in resp.iter_lines():
+                    if cancelled.is_set() or not context.is_active():
+                        logger.info("PredictStream interrupted by client")
+                        break
                     if not line or not line.startswith("data:"):
                         continue
                     raw = line[5:].strip()
@@ -599,15 +630,21 @@ class InferZeroBackend(backend_pb2_grpc.BackendServicer):
                             chat_deltas=chat_deltas,
                         )
             logger.info(
-                "PredictStream finished (chunks=%d, content_chars=%d, reasoning_chars=%d, tool_call_chunks=%d)",
+                "PredictStream finished (chunks=%d, content_chars=%d, reasoning_chars=%d, tool_call_chunks=%d, cancelled=%s)",
                 chunks_yielded,
                 content_chars,
                 reasoning_chars,
                 tool_call_chunks,
+                cancelled.is_set(),
             )
         except Exception as exc:
+            if cancelled.is_set() or not context.is_active():
+                logger.info("PredictStream aborted cleanly on client disconnect")
+                return
             logger.exception("PredictStream failed")
             context.abort(grpc.StatusCode.INTERNAL, f"inferzero stream failed: {exc}")
+        finally:
+            req_client.close()
 
     def AudioTranscription(
         self,
