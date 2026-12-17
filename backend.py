@@ -132,6 +132,13 @@ class InferZeroBackend(backend_pb2_grpc.BackendServicer):
     def Health(self, request: backend_pb2.HealthMessage, context: grpc.ServicerContext) -> backend_pb2.Reply:
         return backend_pb2.Reply(message=b"OK")
 
+    def Status(self, request: backend_pb2.HealthMessage, context: grpc.ServicerContext) -> backend_pb2.StatusResponse:
+        if self._proc is None or self._base_url is None:
+            return backend_pb2.StatusResponse(state=backend_pb2.StatusResponse.UNINITIALIZED)
+        if self._proc.poll() is not None:
+            return backend_pb2.StatusResponse(state=backend_pb2.StatusResponse.ERROR)
+        return backend_pb2.StatusResponse(state=backend_pb2.StatusResponse.READY)
+
     def Free(self, request: backend_pb2.HealthMessage, context: grpc.ServicerContext) -> backend_pb2.Result:
         with self._lock:
             self._stop_server_locked()
@@ -348,6 +355,20 @@ class InferZeroBackend(backend_pb2_grpc.BackendServicer):
         # Assume raw base64 image data
         return f"data:image/png;base64,{img}"
 
+    @staticmethod
+    def _format_input_audio(audio: str) -> dict[str, str]:
+        audio = audio.strip()
+        if audio.startswith("data:") and ";base64," in audio:
+            header, b64 = audio.split(";base64,", 1)
+            fmt = header.split("/")[-1] if "/" in header else "wav"
+            return {"data": b64, "format": fmt}
+        p = Path(audio)
+        if p.is_file():
+            fmt = p.suffix.lstrip(".").lower() or "wav"
+            b64 = base64.b64encode(p.read_bytes()).decode("ascii")
+            return {"data": b64, "format": fmt}
+        return {"data": audio, "format": "wav"}
+
     def _build_payload(self, request: backend_pb2.PredictOptions, stream: bool) -> tuple[str, dict[str, Any]]:
         use_chat = len(request.Messages) > 0
         payload: dict[str, Any] = {
@@ -372,9 +393,10 @@ class InferZeroBackend(backend_pb2_grpc.BackendServicer):
                         pass
                 messages.append(entry)
 
-            # Attach multimodal images to the last user message
+            # Attach multimodal images & audios to the last user message
             images = list(getattr(request, "Images", []) or [])
-            if images:
+            audios = list(getattr(request, "Audios", []) or [])
+            if images or audios:
                 target_idx = next(
                     (i for i in range(len(messages) - 1, -1, -1) if messages[i].get("role") == "user"),
                     len(messages) - 1,
@@ -386,6 +408,8 @@ class InferZeroBackend(backend_pb2_grpc.BackendServicer):
                         parts.append({"type": "text", "text": existing})
                     for img in images:
                         parts.append({"type": "image_url", "image_url": {"url": self._format_image_url(img)}})
+                    for aud in audios:
+                        parts.append({"type": "input_audio", "input_audio": self._format_input_audio(aud)})
                     messages[target_idx]["content"] = parts
 
             payload["messages"] = messages
@@ -399,6 +423,20 @@ class InferZeroBackend(backend_pb2_grpc.BackendServicer):
                     payload["tool_choice"] = json.loads(request.ToolChoice)
                 except json.JSONDecodeError:
                     payload["tool_choice"] = request.ToolChoice
+            if getattr(request, "Grammar", ""):
+                g = request.Grammar.strip()
+                if g.lower() == "json" or g == "{}":
+                    payload["response_format"] = {"type": "json_object"}
+                elif g.startswith("{"):
+                    try:
+                        schema = json.loads(g)
+                        if isinstance(schema, dict):
+                            payload["response_format"] = {
+                                "type": "json_schema",
+                                "json_schema": {"name": "response", "schema": schema},
+                            }
+                    except json.JSONDecodeError:
+                        logger.warning("Ignoring non-JSON GBNF Grammar (serverz supports JSON Schema only)")
             endpoint = "/v1/chat/completions"
         else:
             payload["prompt"] = request.Prompt
@@ -517,6 +555,7 @@ class InferZeroBackend(backend_pb2_grpc.BackendServicer):
                 logprobs_bytes = json.dumps(first["logprobs"]).encode("utf-8")
 
         usage = data.get("usage") or {}
+        timings = data.get("timings") or {}
         cached_tokens = int((usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0)
         chat_deltas = []
         if text or reasoning or tool_calls:
@@ -527,6 +566,8 @@ class InferZeroBackend(backend_pb2_grpc.BackendServicer):
             message=text.encode("utf-8"),
             tokens=int(usage.get("completion_tokens") or 0),
             prompt_tokens=int(usage.get("prompt_tokens") or 0),
+            timing_prompt_processing=float(timings.get("prompt_ms") or 0.0) / 1000.0,
+            timing_token_generation=float(timings.get("predicted_ms") or 0.0) / 1000.0,
             cached_tokens=cached_tokens,
             logprobs=logprobs_bytes,
             chat_deltas=chat_deltas,
@@ -599,8 +640,9 @@ class InferZeroBackend(backend_pb2_grpc.BackendServicer):
                             logprobs_bytes = json.dumps(first["logprobs"]).encode("utf-8")
 
                     usage = chunk.get("usage") or {}
+                    timings = chunk.get("timings") or {}
                     cached_tokens = int((usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0)
-                    if text or reasoning or tool_calls or logprobs_bytes or usage:
+                    if text or reasoning or tool_calls or logprobs_bytes or usage or timings:
                         chunks_yielded += 1
                         if chunks_yielded == 1:
                             logger.info(
@@ -625,6 +667,8 @@ class InferZeroBackend(backend_pb2_grpc.BackendServicer):
                             message=text.encode("utf-8"),
                             tokens=int(usage.get("completion_tokens") or 0),
                             prompt_tokens=int(usage.get("prompt_tokens") or 0),
+                            timing_prompt_processing=float(timings.get("prompt_ms") or 0.0) / 1000.0,
+                            timing_token_generation=float(timings.get("predicted_ms") or 0.0) / 1000.0,
                             cached_tokens=cached_tokens,
                             logprobs=logprobs_bytes,
                             chat_deltas=chat_deltas,
