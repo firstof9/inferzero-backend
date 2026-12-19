@@ -340,8 +340,7 @@ class InferZeroService final : public backend::Backend::Service {
 
       if (!whisper_dir.empty() && whisper_dir != "off" && fs::is_directory(whisper_dir)) {
         whisper_model_ = std::make_unique<whisper::Model>(whisper_dir);
-        whisper_engine_ = std::make_unique<WhisperEngine>();
-        whisper_engine_->init(*whisper_model_, eo.kernel_dir, false);
+        whisper_engine_ = std::make_unique<WhisperEngine>(*whisper_model_, eo.kernel_dir, 5, false);
         whisper_transcriber_ = std::make_unique<whisper::Transcriber>(*whisper_model_, *whisper_engine_);
         std::fprintf(stderr, "[inferzero-grpc] Loaded Whisper model from %s\n", whisper_dir.c_str());
       }
@@ -464,17 +463,17 @@ class InferZeroService final : public backend::Backend::Service {
       auto pcm = audio::decode_16k_file(req->dst());
       whisper::Options wopt;
       if (!req->language().empty()) wopt.language = req->language();
-      if (!req->prompt().empty()) wopt.prompt = req->prompt();
-      wopt.translate = req->translate();
+      if (!req->prompt().empty()) wopt.initial_prompt = req->prompt();
+      if (req->translate()) wopt.task = "translate";
       auto res = whisper_transcriber_->run(pcm, wopt);
-      resp->set_text(res.text);
-      resp->set_language(res.language);
-      resp->set_duration(static_cast<float>(pcm.size()) / 16000.0f);
+      resp->set_text(res.text());
+      resp->set_language(!res.segments.empty() ? res.segments[0].lang : wopt.language);
+      resp->set_duration(static_cast<float>(res.duration > 0 ? res.duration : (static_cast<double>(pcm.size()) / 16000.0)));
       for (size_t i = 0; i < res.segments.size(); ++i) {
         auto* seg = resp->add_segments();
         seg->set_id(static_cast<int32_t>(i));
-        seg->set_start(static_cast<int64_t>(res.segments[i].t0 * 1e9));
-        seg->set_end(static_cast<int64_t>(res.segments[i].t1 * 1e9));
+        seg->set_start(static_cast<int64_t>(res.segments[i].start * 1e9));
+        seg->set_end(static_cast<int64_t>(res.segments[i].end * 1e9));
         seg->set_text(res.segments[i].text);
       }
     } catch (const std::exception& e) {
@@ -617,7 +616,7 @@ class InferZeroService final : public backend::Backend::Service {
             } else {
               bytes = img::base64_decode(img_str);
             }
-            img::ImageRGB rgb = img::decode(bytes);
+            ImageRGB rgb = img::decode(bytes);
             int n_tok = 0, gw = 0, gh = 0;
             img_embs.push_back(vision_->encode(rgb, n_tok, gw, gh));
             img_prefix.push_back(vs);
