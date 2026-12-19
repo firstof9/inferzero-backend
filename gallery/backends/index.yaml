@@ -4,6 +4,7 @@
   capabilities:
     default: intel-inferzero
     intel: intel-inferzero
+    vulkan: intel-inferzero
   channel: latest
   description: |
     inferzero gRPC backend for LocalAI with Intel Level Zero / OpenCL GPU acceleration (Core Ultra iGPU & Arc dGPU)
@@ -55,6 +56,7 @@
   capabilities:
     default: intel-inferzero-cpp
     intel: intel-inferzero-cpp
+    vulkan: intel-inferzero-cpp
   channel: latest
   description: |
     Native C++20 inferzero gRPC backend for LocalAI (no Python/HTTP hop) with Intel Level Zero / OpenCL GPU acceleration
