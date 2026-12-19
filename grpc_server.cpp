@@ -77,9 +77,9 @@ static std::string build_prompt_from_request(const backend::PredictOptions& req,
   opt.add_generation_prompt = true;
   opt.enable_thinking = true;
   if (eng.hp.qwen4) {
-    return render_qwen4(messages, out_tools, opt);
+    return chat::render_qwen4(messages, out_tools, opt);
   }
-  return render(messages, out_tools, opt, false);
+  return chat::render(messages, out_tools, opt, false);
 }
 
 static std::string build_token_logprobs_json(const std::vector<float>& logits, int chosen_id,
@@ -309,7 +309,7 @@ class InferZeroService final : public backend::Backend::Service {
                        backend::Reply* reply) override {
     std::string full_content;
     std::string full_reasoning;
-    std::vector<ToolCall> tool_calls;
+    std::vector<chat::ToolCall> tool_calls;
     int prompt_tokens = 0;
     int gen_tokens = 0;
     int cached_tokens = 0;
@@ -350,7 +350,7 @@ class InferZeroService final : public backend::Backend::Service {
 
   grpc::Status PredictStream(grpc::ServerContext* ctx, const backend::PredictOptions* req,
                              grpc::ServerWriter<backend::Reply>* writer) override {
-    std::vector<ToolCall> tool_calls;
+    std::vector<chat::ToolCall> tool_calls;
     int prompt_tokens = 0;
     int gen_tokens = 0;
     int cached_tokens = 0;
@@ -424,7 +424,7 @@ class InferZeroService final : public backend::Backend::Service {
   grpc::Status run_generation(grpc::ServerContext* ctx, const backend::PredictOptions& req,
                               EmitFn&& emit, int& out_prompt_tokens, int& out_gen_tokens,
                               int& out_cached_tokens, double& out_prompt_s, double& out_gen_s,
-                              std::vector<ToolCall>& out_tool_calls) {
+                              std::vector<chat::ToolCall>& out_tool_calls) {
     std::lock_guard<std::mutex> lock(mu_);
     if (!engine_ || !vocab_) {
       return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION, "No model is loaded");
@@ -467,7 +467,7 @@ class InferZeroService final : public backend::Backend::Service {
     if (!req.logitbias().empty()) {
       Json lb;
       if (Json::try_parse(req.logitbias(), lb) && lb.is_object()) {
-        for (const auto& kv : lb.obj) {
+        for (const auto& kv : lb.entries()) {
           try {
             int tid = std::stoi(kv.first);
             if (kv.second.is_number()) logit_bias[tid] = static_cast<float>(kv.second.as_double());
@@ -601,8 +601,8 @@ class InferZeroService final : public backend::Backend::Service {
         }
       }
 
-      if (!tools_json.empty() && !acc_content.empty()) {
-        out_tool_calls = parse_tool_calls(acc_content, tools_json);
+      if (tools_json.size() > 0 && !acc_content.empty()) {
+        out_tool_calls = chat::parse_tool_calls(acc_content, tools_json);
       }
 
       out_gen_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_gen_start).count();
