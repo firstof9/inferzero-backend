@@ -11,3 +11,17 @@
     - "intel"
     - "level-zero"
   uri: "ghcr.io/firstof9/inferzero-backend:main"
+
+- name: "inferzero-cpp"
+  license: apache-2.0
+  description: |
+    Native C++20 inferzero gRPC backend for LocalAI (no Python/HTTP hop) with Intel Level Zero / OpenCL GPU acceleration
+  urls:
+    - https://github.com/firstof9/inferzero-backend
+  tags:
+    - "llm"
+    - "text-generation"
+    - "intel"
+    - "level-zero"
+    - "cpp"
+  uri: "ghcr.io/firstof9/inferzero-backend:cpp-native"
