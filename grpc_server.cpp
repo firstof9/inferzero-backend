@@ -470,7 +470,7 @@ class InferZeroService final : public backend::Backend::Service {
         for (const auto& kv : lb.entries()) {
           try {
             int tid = std::stoi(kv.first);
-            if (kv.second.is_number()) logit_bias[tid] = static_cast<float>(kv.second.as_double());
+            if (kv.second.is_number()) logit_bias[tid] = static_cast<float>(kv.second.as_number());
           } catch (...) {
           }
         }
