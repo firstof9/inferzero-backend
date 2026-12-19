@@ -1,15 +1,41 @@
-# LocalAI Backend Library entry (schemaVersion: 1)
+# LocalAI Backend Library index (schemaVersion: 1)
+# Meta entries (capabilities) + concrete Linux amd64 OCI artifacts
 - alias: inferzero
-  arch: amd64
-  artifact: oci://ghcr.io/firstof9/inferzero-backend:main
+  capabilities:
+    default: intel-inferzero
+    intel: intel-inferzero
   channel: latest
   description: |
     inferzero gRPC backend for LocalAI with Intel Level Zero / OpenCL GPU acceleration (Core Ultra iGPU & Arc dGPU)
   id: inferzero
   kind: backend
   license: apache-2.0
-  mutable: true
   name: inferzero
+  schemaVersion: 1
+  tags:
+    - LLM
+    - text-to-text
+    - text-generation
+    - vision
+    - transcription
+    - GPU
+    - intel
+    - level-zero
+  urls:
+    - https://github.com/firstof9/inferzero-backend
+  version: 0.0.0-latest
+
+- alias: inferzero
+  arch: amd64
+  artifact: oci://ghcr.io/firstof9/inferzero-backend:main
+  channel: latest
+  description: |
+    inferzero gRPC backend for LocalAI with Intel Level Zero / OpenCL GPU acceleration (Core Ultra iGPU & Arc dGPU)
+  id: intel-inferzero
+  kind: backend
+  license: apache-2.0
+  mutable: true
+  name: intel-inferzero
   os: linux
   schemaVersion: 1
   tags:
@@ -26,16 +52,42 @@
   version: 0.0.0-latest
 
 - alias: inferzero-cpp
-  arch: amd64
-  artifact: oci://ghcr.io/firstof9/inferzero-backend:cpp-native
+  capabilities:
+    default: intel-inferzero-cpp
+    intel: intel-inferzero-cpp
   channel: latest
   description: |
     Native C++20 inferzero gRPC backend for LocalAI (no Python/HTTP hop) with Intel Level Zero / OpenCL GPU acceleration
   id: inferzero-cpp
   kind: backend
   license: apache-2.0
-  mutable: true
   name: inferzero-cpp
+  schemaVersion: 1
+  tags:
+    - LLM
+    - text-to-text
+    - text-generation
+    - vision
+    - transcription
+    - GPU
+    - intel
+    - level-zero
+    - cpp
+  urls:
+    - https://github.com/firstof9/inferzero-backend
+  version: 0.0.0-latest
+
+- alias: inferzero-cpp
+  arch: amd64
+  artifact: oci://ghcr.io/firstof9/inferzero-backend:cpp-native
+  channel: latest
+  description: |
+    Native C++20 inferzero gRPC backend for LocalAI (no Python/HTTP hop) with Intel Level Zero / OpenCL GPU acceleration
+  id: intel-inferzero-cpp
+  kind: backend
+  license: apache-2.0
+  mutable: true
+  name: intel-inferzero-cpp
   os: linux
   schemaVersion: 1
   tags:
