@@ -5,11 +5,12 @@ A native C++20 LocalAI gRPC backend that embeds [inferzero](https://github.com/r
 ## How It Works
 
 Unlike the `main` branch (which wraps `serverz` in Python over localhost HTTP), `cpp-native` compiles a single native C++20 gRPC binary (`bin/inferzero-grpc`) directly against `inferzero`'s headers:
-- **Zero Python / HTTP overhead:** Direct token-by-token streaming via gRPC `ServerWriter<Reply>`.
-- **Speculative decoding:** Supports `--mtp`, `--mtp-drafts`, `--mtp-model`, `--dflash`, `--dspark`, and `--copy-draft`.
-- **Prefix KV-cache reuse:** Reuses the engine's KV cache across multi-turn conversations when the prompt extends the previous turn's prefix, reporting `cached_tokens` to LocalAI.
-- **Reasoning/thinking support:** Splits `<think>...</think>` into LocalAI's `ChatDelta.reasoning_content` vs `content`.
-- **Supported gRPC RPCs:** `Health`, `LoadModel`, `Free`, `Predict`, `PredictStream`, `TokenizeString`, and `Detokenize`.
+- **Zero Python / HTTP overhead:** Direct token-by-token streaming via gRPC `ServerWriter<Reply>` with instant request cancellation.
+- **Native chat templates & Tool Calling:** Uses `inferzero`'s `src/chat.h` (`render` / `render_qwen4` / `parse_tool_calls`) for Qwen3.5/3.6/3.8/4 and `ToolCallDelta` streaming.
+- **Multimodal Vision & Audio:** Supports Qwen3-VL `mmproj` (`Images`), and Whisper `AudioTranscription` (`--whisper DIR` or loading a faster-whisper folder).
+- **Multi-GPU & Speculative Decoding:** Supports tensor-parallel (`TpEngine`, `--gpus N`) and layer-split (`PpEngine`, `--gpus N --split layer --tensor-split a,b`), plus `--mtp`, `--mtp-drafts`, `--mtp-model`, `--dflash`, `--dspark`, and `--copy-draft`.
+- **Prefix KV-cache reuse, Logprobs & Timing:** Reuses the KV cache across multi-turn conversations (`cached_tokens`), supports `LogitBias` & `Logprobs`/`TopLogprobs`, splits `<think>...</think>` into `ChatDelta.reasoning_content`, and reports prompt/generation timings.
+- **Supported gRPC RPCs:** `Health`, `Status`, `LoadModel`, `Free`, `Predict`, `PredictStream`, `AudioTranscription`, `TokenizeString`, and `Detokenize`.
 
 ## Installing in LocalAI
 

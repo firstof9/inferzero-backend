@@ -8,6 +8,8 @@
 #include "src/whisper.h"
 #include "zero/vision_qwen3vl.h"
 #include "zero/whisper_engine.h"
+#include "zero/mgpu/engine_tp.h"
+#include "zero/mgpu/engine_pp.h"
 #include "tools/sampler.h"
 
 #include "backend.pb.h"
@@ -51,7 +53,7 @@ static fs::path executable_dir(const char* argv0) {
 }
 
 static std::string build_prompt_from_request(const backend::PredictOptions& req,
-                                             const Engine& eng,
+                                             bool is_qwen4,
                                              Json& out_tools) {
   out_tools = Json::array();
   if (!req.tools().empty()) {
@@ -82,7 +84,7 @@ static std::string build_prompt_from_request(const backend::PredictOptions& req,
   ChatOptions opt;
   opt.add_generation_prompt = true;
   opt.enable_thinking = true;
-  if (eng.hp.qwen4) {
+  if (is_qwen4) {
     return chat::render_qwen4(messages, out_tools, opt);
   }
   return chat::render(messages, out_tools, opt, false);
@@ -143,8 +145,9 @@ class InferZeroService final : public backend::Backend::Service {
   grpc::Status Status(grpc::ServerContext*, const backend::HealthMessage*,
                       backend::StatusResponse* resp) override {
     std::lock_guard<std::mutex> lock(mu_);
-    resp->set_state((engine_ || whisper_transcriber_) ? backend::StatusResponse::READY
-                                                      : backend::StatusResponse::UNINITIALIZED);
+    resp->set_state((engine_loaded() || whisper_transcriber_)
+                        ? backend::StatusResponse::READY
+                        : backend::StatusResponse::UNINITIALIZED);
     return grpc::Status::OK;
   }
 
@@ -155,6 +158,8 @@ class InferZeroService final : public backend::Backend::Service {
     whisper_transcriber_.reset();
     whisper_engine_.reset();
     whisper_model_.reset();
+    tp_engine_.reset();
+    pp_engine_.reset();
     engine_.reset();
     vocab_.reset();
     stop_ids_.clear();
@@ -250,6 +255,9 @@ class InferZeroService final : public backend::Backend::Service {
     std::string mmproj_path = req->mmproj();
     std::string whisper_dir;
     bool no_mmproj = false;
+    int n_gpus = req->tensorparallelsize() > 1 ? req->tensorparallelsize() : 1;
+    std::string split_mode = "tensor";
+    std::string tensor_split_str = req->tensorsplit();
 
     for (size_t i = 0; i < opt_tokens.size(); ++i) {
       const std::string& a = opt_tokens[i];
@@ -259,6 +267,13 @@ class InferZeroService final : public backend::Backend::Service {
       if (a == "--mtp" || a == "mtp") eo.mtp = true;
       else if (a == "--ctx-size" || a == "--ctx" || a == "-c") { int v = std::atoi(next_val().c_str()); if (v > 0) eo.ctx = v; }
       else if (a == "--batch-size" || a == "-b" || a == "--chunk") { int v = std::atoi(next_val().c_str()); if (v > 0) eo.chunk = v; }
+      else if (a == "--slots" || a == "--parallel" || a == "-np") { int v = std::atoi(next_val().c_str()); if (v >= 1 && v <= 8) eo.slots = v; }
+      else if (a == "--gpus") { int v = std::atoi(next_val().c_str()); if (v >= 1) n_gpus = v; }
+      else if (a == "--split" || a == "--split-mode" || a == "-sm") {
+        std::string m = next_val();
+        split_mode = (m == "layer") ? "layer" : "tensor";
+      }
+      else if (a == "--tensor-split") { tensor_split_str = next_val(); }
       else if (a == "--mtp-drafts" || a == "--draft-max") { int v = std::atoi(next_val().c_str()); if (v > 0) eo.mtp_drafts = v; }
       else if (a == "--mtp-model" || a == "--model-draft" || a == "-md") { eo.mtp_model = next_val(); eo.mtp = true; }
       else if (a == "--mmproj") { mmproj_path = next_val(); }
@@ -288,6 +303,15 @@ class InferZeroService final : public backend::Backend::Service {
       else if (a == "--kernels") { std::string k = next_val(); if (!k.empty()) eo.kernel_dir = k; }
     }
 
+    std::vector<double> pp_shares;
+    if (!tensor_split_str.empty()) {
+      std::stringstream ss(tensor_split_str);
+      std::string item;
+      while (std::getline(ss, item, ',')) {
+        if (!item.empty()) pp_shares.push_back(std::atof(item.c_str()));
+      }
+    }
+
     if (!no_mmproj && !mmproj_path.empty() && !fs::path(mmproj_path).is_absolute()) {
       if (!req->modelpath().empty() && fs::exists(fs::path(req->modelpath()) / mmproj_path)) {
         mmproj_path = (fs::path(req->modelpath()) / mmproj_path).string();
@@ -296,14 +320,16 @@ class InferZeroService final : public backend::Backend::Service {
       }
     }
 
-    std::fprintf(stderr, "[inferzero-grpc] Loading model: %s (ctx=%d, chunk=%d, mtp=%d, kernels=%s)\n",
-                 model_path.c_str(), eo.ctx, eo.chunk, eo.mtp ? 1 : 0, eo.kernel_dir.c_str());
+    std::fprintf(stderr, "[inferzero-grpc] Loading model: %s (ctx=%d, chunk=%d, gpus=%d, split=%s, slots=%d, mtp=%d)\n",
+                 model_path.c_str(), eo.ctx, eo.chunk, n_gpus, split_mode.c_str(), eo.slots, eo.mtp ? 1 : 0);
 
     try {
       vision_.reset();
       whisper_transcriber_.reset();
       whisper_engine_.reset();
       whisper_model_.reset();
+      tp_engine_.reset();
+      pp_engine_.reset();
       engine_.reset();
       vocab_.reset();
       stop_ids_.clear();
@@ -314,6 +340,8 @@ class InferZeroService final : public backend::Backend::Service {
         whisper_dir = model_path;
       } else {
         GgufFile g(model_path);
+        is_qwen4_ = (g.get_str("general.architecture") == "qwen4" ||
+                     g.get_str("general.architecture") == "qwen4moe");
         vocab_ = std::make_unique<Vocab>(g);
         if (vocab_->eos >= 0) stop_ids_.insert(vocab_->eos);
         for (const char* tok : {"<|im_end|>", "<|endoftext|>", "<end_of_turn>"}) {
@@ -321,19 +349,31 @@ class InferZeroService final : public backend::Backend::Service {
           if (id >= 0) stop_ids_.insert(id);
         }
 
-        engine_ = std::make_unique<Engine>(model_path, eo);
-        if (engine_->has_mtp) {
-          engine_->warm_up_once(vocab_->bos >= 0 ? vocab_->bos : 0, false);
-        }
+        if (n_gpus > 1 && split_mode == "layer") {
+          eo.mtp = false;
+          pp_engine_ = std::make_unique<PpEngine>(model_path, eo, n_gpus, pp_shares);
+          loaded_ctx_ = eo.ctx;
+        } else if (n_gpus > 1) {
+          eo.mtp = false;
+          tp_engine_ = std::make_unique<TpEngine>(model_path, eo, n_gpus);
+          loaded_ctx_ = eo.ctx;
+        } else {
+          engine_ = std::make_unique<Engine>(model_path, eo);
+          loaded_ctx_ = engine_->ctx;
+          is_qwen4_ = engine_->hp.qwen4;
+          if (engine_->has_mtp) {
+            engine_->warm_up_once(vocab_->bos >= 0 ? vocab_->bos : 0, false);
+          }
 
-        if (!no_mmproj && !mmproj_path.empty() && fs::exists(mmproj_path)) {
-          try {
-            vision_ = std::make_unique<VisionQwen3VL>(mmproj_path, *engine_);
-            std::fprintf(stderr, "[inferzero-grpc] Loaded Qwen3-VL vision projector: %s\n",
-                         mmproj_path.c_str());
-          } catch (const std::exception& ve) {
-            std::fprintf(stderr, "[inferzero-grpc] Warning: could not load mmproj %s: %s\n",
-                         mmproj_path.c_str(), ve.what());
+          if (!no_mmproj && !mmproj_path.empty() && fs::exists(mmproj_path)) {
+            try {
+              vision_ = std::make_unique<VisionQwen3VL>(mmproj_path, *engine_);
+              std::fprintf(stderr, "[inferzero-grpc] Loaded Qwen3-VL vision projector: %s\n",
+                           mmproj_path.c_str());
+            } catch (const std::exception& ve) {
+              std::fprintf(stderr, "[inferzero-grpc] Warning: could not load mmproj %s: %s\n",
+                           mmproj_path.c_str(), ve.what());
+            }
           }
         }
       }
@@ -349,6 +389,8 @@ class InferZeroService final : public backend::Backend::Service {
       whisper_transcriber_.reset();
       whisper_engine_.reset();
       whisper_model_.reset();
+      tp_engine_.reset();
+      pp_engine_.reset();
       engine_.reset();
       vocab_.reset();
       result->set_success(false);
@@ -507,18 +549,32 @@ class InferZeroService final : public backend::Backend::Service {
   }
 
  private:
+  bool engine_loaded() const { return engine_ || tp_engine_ || pp_engine_; }
+
+  void engine_reset() {
+    if (engine_) engine_->reset();
+    else if (tp_engine_) tp_engine_->reset();
+    else if (pp_engine_) pp_engine_->reset();
+  }
+
+  const std::vector<float>& engine_forward(const int* toks, int n) {
+    if (engine_) return engine_->forward(toks, n);
+    if (tp_engine_) return tp_engine_->forward(toks, n);
+    return pp_engine_->forward(toks, n);
+  }
+
   template <typename EmitFn>
   grpc::Status run_generation(grpc::ServerContext* ctx, const backend::PredictOptions& req,
                               EmitFn&& emit, int& out_prompt_tokens, int& out_gen_tokens,
                               int& out_cached_tokens, double& out_prompt_s, double& out_gen_s,
                               std::vector<chat::ToolCall>& out_tool_calls) {
     std::lock_guard<std::mutex> lock(mu_);
-    if (!engine_ || !vocab_) {
+    if (!engine_loaded() || !vocab_) {
       return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION, "No model is loaded");
     }
 
     Json tools_json;
-    const std::string prompt = build_prompt_from_request(req, *engine_, tools_json);
+    const std::string prompt = build_prompt_from_request(req, is_qwen4_, tools_json);
     std::vector<int> prompt_ids = vocab_->encode(prompt);
     if (vocab_->bos >= 0 && (prompt_ids.empty() || prompt_ids[0] != vocab_->bos)) {
       prompt_ids.insert(prompt_ids.begin(), vocab_->bos);
@@ -588,7 +644,7 @@ class InferZeroService final : public backend::Backend::Service {
     };
 
     const int max_tokens =
-        req.tokens() > 0 ? req.tokens() : std::max(1, engine_->ctx - out_prompt_tokens);
+        req.tokens() > 0 ? req.tokens() : std::max(1, loaded_ctx_ - out_prompt_tokens);
     std::vector<std::string> stop_prompts(req.stopprompts().begin(), req.stopprompts().end());
 
     try {
@@ -665,8 +721,9 @@ class InferZeroService final : public backend::Backend::Service {
         }
       }
 
-      // Exact-prefix KV cache reuse across multi-turn conversations (text-only)
+      // Exact-prefix KV cache reuse across multi-turn conversations (single-GPU text-only)
       const bool can_reuse =
+          engine_ &&
           !has_images &&
           !cached_ids_.empty() &&
           engine_->pos == static_cast<int>(cached_ids_.size()) &&
@@ -679,14 +736,14 @@ class InferZeroService final : public backend::Backend::Service {
         const int suffix_len = static_cast<int>(prompt_ids.size() - cached_ids_.size());
         std::fprintf(stderr, "[inferzero-grpc] KV cache hit: %d cached, %d new prompt tokens\n",
                      out_cached_tokens, suffix_len);
-        logits = &engine_->forward(prompt_ids.data() + out_cached_tokens, suffix_len);
+        logits = &engine_forward(prompt_ids.data() + out_cached_tokens, suffix_len);
       } else {
-        engine_->reset();
+        engine_reset();
         cached_ids_.clear();
-        if (has_images) {
+        if (has_images && engine_) {
           engine_->set_media(prompt_ids.data(), prompt_ids.size(), &media_rows, &media_rpos);
         }
-        logits = &engine_->forward(prompt_ids.data(), static_cast<int>(prompt_ids.size()));
+        logits = &engine_forward(prompt_ids.data(), static_cast<int>(prompt_ids.size()));
       }
       const auto t_gen_start = std::chrono::steady_clock::now();
       out_prompt_s = std::chrono::duration<double>(t_gen_start - t_prefill_start).count();
@@ -727,7 +784,7 @@ class InferZeroService final : public backend::Backend::Service {
       };
 
       std::string lp_json;
-      if (engine_->has_mtp) {
+      if (engine_ && engine_->has_mtp) {
         const size_t V = static_cast<size_t>(engine_->hp.n_vocab);
         int tok = sample_with_bias(*logits, recent, lp_json);
         while (out_gen_tokens < max_tokens) {
@@ -759,7 +816,7 @@ class InferZeroService final : public backend::Backend::Service {
           int next_tok = sample_with_bias(*logits, recent, lp_json);
           if (!emit_token(next_tok, lp_json)) break;
           if (step + 1 < max_tokens) {
-            logits = &engine_->forward(&next_tok, 1);
+            logits = &engine_forward(&next_tok, 1);
           }
         }
       }
@@ -770,7 +827,7 @@ class InferZeroService final : public backend::Backend::Service {
 
       out_gen_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_gen_start).count();
 
-      if (engine_->pos == static_cast<int>(recent.size())) {
+      if (engine_ && engine_->pos == static_cast<int>(recent.size())) {
         cached_ids_ = recent;
       } else {
         cached_ids_.clear();
@@ -788,10 +845,14 @@ class InferZeroService final : public backend::Backend::Service {
   std::mutex mu_;
   std::unique_ptr<Vocab> vocab_;
   std::unique_ptr<Engine> engine_;
+  std::unique_ptr<TpEngine> tp_engine_;
+  std::unique_ptr<PpEngine> pp_engine_;
   std::unique_ptr<VisionQwen3VL> vision_;
   std::unique_ptr<whisper::Model> whisper_model_;
   std::unique_ptr<WhisperEngine> whisper_engine_;
   std::unique_ptr<whisper::Transcriber> whisper_transcriber_;
+  int loaded_ctx_ = 32768;
+  bool is_qwen4_ = false;
   std::set<int> stop_ids_;
   std::vector<int> cached_ids_;
 };
