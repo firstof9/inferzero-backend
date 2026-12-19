@@ -3,6 +3,11 @@
 #include "zero/engine.h"
 #include "src/tokenizer.h"
 #include "src/chat.h"
+#include "src/image.h"
+#include "src/audio.h"
+#include "src/whisper.h"
+#include "zero/vision_qwen3vl.h"
+#include "zero/whisper_engine.h"
 #include "tools/sampler.h"
 
 #include "backend.pb.h"
@@ -18,6 +23,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -137,14 +143,18 @@ class InferZeroService final : public backend::Backend::Service {
   grpc::Status Status(grpc::ServerContext*, const backend::HealthMessage*,
                       backend::StatusResponse* resp) override {
     std::lock_guard<std::mutex> lock(mu_);
-    resp->set_state(engine_ ? backend::StatusResponse::READY
-                            : backend::StatusResponse::UNINITIALIZED);
+    resp->set_state((engine_ || whisper_transcriber_) ? backend::StatusResponse::READY
+                                                      : backend::StatusResponse::UNINITIALIZED);
     return grpc::Status::OK;
   }
 
   grpc::Status Free(grpc::ServerContext*, const backend::HealthMessage*,
                     backend::Result* result) override {
     std::lock_guard<std::mutex> lock(mu_);
+    vision_.reset();
+    whisper_transcriber_.reset();
+    whisper_engine_.reset();
+    whisper_model_.reset();
     engine_.reset();
     vocab_.reset();
     stop_ids_.clear();
@@ -237,6 +247,10 @@ class InferZeroService final : public backend::Backend::Service {
       std::string tok;
       while (iss >> tok) opt_tokens.push_back(tok);
     }
+    std::string mmproj_path = req->mmproj();
+    std::string whisper_dir;
+    bool no_mmproj = false;
+
     for (size_t i = 0; i < opt_tokens.size(); ++i) {
       const std::string& a = opt_tokens[i];
       auto next_val = [&]() -> std::string {
@@ -247,6 +261,9 @@ class InferZeroService final : public backend::Backend::Service {
       else if (a == "--batch-size" || a == "-b" || a == "--chunk") { int v = std::atoi(next_val().c_str()); if (v > 0) eo.chunk = v; }
       else if (a == "--mtp-drafts" || a == "--draft-max") { int v = std::atoi(next_val().c_str()); if (v > 0) eo.mtp_drafts = v; }
       else if (a == "--mtp-model" || a == "--model-draft" || a == "-md") { eo.mtp_model = next_val(); eo.mtp = true; }
+      else if (a == "--mmproj") { mmproj_path = next_val(); }
+      else if (a == "--no-mmproj") { no_mmproj = true; mmproj_path.clear(); }
+      else if (a == "--whisper") { whisper_dir = next_val(); }
       else if (a == "--flash-attn" || a == "-fa") {
         std::string v = next_val();
         if (v == "off" || v == "false" || v == "0" || v == "disabled") setenv("ARC_ATTN_FX", "0", 1);
@@ -271,28 +288,68 @@ class InferZeroService final : public backend::Backend::Service {
       else if (a == "--kernels") { std::string k = next_val(); if (!k.empty()) eo.kernel_dir = k; }
     }
 
+    if (!no_mmproj && !mmproj_path.empty() && !fs::path(mmproj_path).is_absolute()) {
+      if (!req->modelpath().empty() && fs::exists(fs::path(req->modelpath()) / mmproj_path)) {
+        mmproj_path = (fs::path(req->modelpath()) / mmproj_path).string();
+      } else if (fs::exists(fs::path(model_path).parent_path() / mmproj_path)) {
+        mmproj_path = (fs::path(model_path).parent_path() / mmproj_path).string();
+      }
+    }
+
     std::fprintf(stderr, "[inferzero-grpc] Loading model: %s (ctx=%d, chunk=%d, mtp=%d, kernels=%s)\n",
                  model_path.c_str(), eo.ctx, eo.chunk, eo.mtp ? 1 : 0, eo.kernel_dir.c_str());
 
     try {
+      vision_.reset();
+      whisper_transcriber_.reset();
+      whisper_engine_.reset();
+      whisper_model_.reset();
       engine_.reset();
       vocab_.reset();
       stop_ids_.clear();
       cached_ids_.clear();
 
-      GgufFile g(model_path);
-      vocab_ = std::make_unique<Vocab>(g);
-      if (vocab_->eos >= 0) stop_ids_.insert(vocab_->eos);
-      for (const char* tok : {"<|im_end|>", "<|endoftext|>", "<end_of_turn>"}) {
-        int id = vocab_->token(tok);
-        if (id >= 0) stop_ids_.insert(id);
+      // If model_path itself is a faster-whisper directory, load Whisper only
+      if (fs::is_directory(model_path) && fs::exists(fs::path(model_path) / "model.bin")) {
+        whisper_dir = model_path;
+      } else {
+        GgufFile g(model_path);
+        vocab_ = std::make_unique<Vocab>(g);
+        if (vocab_->eos >= 0) stop_ids_.insert(vocab_->eos);
+        for (const char* tok : {"<|im_end|>", "<|endoftext|>", "<end_of_turn>"}) {
+          int id = vocab_->token(tok);
+          if (id >= 0) stop_ids_.insert(id);
+        }
+
+        engine_ = std::make_unique<Engine>(model_path, eo);
+        if (engine_->has_mtp) {
+          engine_->warm_up_once(vocab_->bos >= 0 ? vocab_->bos : 0, false);
+        }
+
+        if (!no_mmproj && !mmproj_path.empty() && fs::exists(mmproj_path)) {
+          try {
+            vision_ = std::make_unique<VisionQwen3VL>(mmproj_path, *engine_);
+            std::fprintf(stderr, "[inferzero-grpc] Loaded Qwen3-VL vision projector: %s\n",
+                         mmproj_path.c_str());
+          } catch (const std::exception& ve) {
+            std::fprintf(stderr, "[inferzero-grpc] Warning: could not load mmproj %s: %s\n",
+                         mmproj_path.c_str(), ve.what());
+          }
+        }
       }
 
-      engine_ = std::make_unique<Engine>(model_path, eo);
-      if (engine_->has_mtp) {
-        engine_->warm_up_once(vocab_->bos >= 0 ? vocab_->bos : 0, false);
+      if (!whisper_dir.empty() && whisper_dir != "off" && fs::is_directory(whisper_dir)) {
+        whisper_model_ = std::make_unique<whisper::Model>(whisper_dir);
+        whisper_engine_ = std::make_unique<WhisperEngine>();
+        whisper_engine_->init(*whisper_model_, eo.kernel_dir, false);
+        whisper_transcriber_ = std::make_unique<whisper::Transcriber>(*whisper_model_, *whisper_engine_);
+        std::fprintf(stderr, "[inferzero-grpc] Loaded Whisper model from %s\n", whisper_dir.c_str());
       }
     } catch (const std::exception& e) {
+      vision_.reset();
+      whisper_transcriber_.reset();
+      whisper_engine_.reset();
+      whisper_model_.reset();
       engine_.reset();
       vocab_.reset();
       result->set_success(false);
@@ -393,6 +450,37 @@ class InferZeroService final : public backend::Backend::Service {
       }
     }
     writer->Write(final_chunk);
+    return grpc::Status::OK;
+  }
+
+  grpc::Status AudioTranscription(grpc::ServerContext*, const backend::TranscriptRequest* req,
+                                  backend::TranscriptResult* resp) override {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!whisper_transcriber_) {
+      return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION,
+                          "No Whisper model is loaded (pass --whisper DIR or load a faster-whisper folder)");
+    }
+    try {
+      auto pcm = audio::decode_16k_file(req->dst());
+      whisper::Options wopt;
+      if (!req->language().empty()) wopt.language = req->language();
+      if (!req->prompt().empty()) wopt.prompt = req->prompt();
+      wopt.translate = req->translate();
+      auto res = whisper_transcriber_->run(pcm, wopt);
+      resp->set_text(res.text);
+      resp->set_language(res.language);
+      resp->set_duration(static_cast<float>(pcm.size()) / 16000.0f);
+      for (size_t i = 0; i < res.segments.size(); ++i) {
+        auto* seg = resp->add_segments();
+        seg->set_id(static_cast<int32_t>(i));
+        seg->set_start(static_cast<int64_t>(res.segments[i].t0 * 1e9));
+        seg->set_end(static_cast<int64_t>(res.segments[i].t1 * 1e9));
+        seg->set_text(res.segments[i].text);
+      }
+    } catch (const std::exception& e) {
+      return grpc::Status(grpc::StatusCode::INTERNAL,
+                          std::string("Whisper transcription error: ") + e.what());
+    }
     return grpc::Status::OK;
   }
 
@@ -506,8 +594,81 @@ class InferZeroService final : public backend::Backend::Service {
 
     try {
       const auto t_prefill_start = std::chrono::steady_clock::now();
-      // Exact-prefix KV cache reuse across multi-turn conversations
+
+      // Encode any attached images via Qwen3-VL vision projector
+      std::vector<std::vector<float>> img_embs;
+      std::vector<const float*> media_rows;
+      std::vector<int> media_rpos;
+      bool has_images = false;
+      if (vision_ && req.images_size() > 0) {
+        const int vs = vocab_->token("<|vision_start|>");
+        const int ve = vocab_->token("<|vision_end|>");
+        const int pad = vocab_->token("<|image_pad|>");
+        if (vs >= 0 && ve >= 0 && pad >= 0) {
+          std::vector<int> img_prefix;
+          int t_pos = 0;
+          for (const auto& img_str : req.images()) {
+            std::vector<uint8_t> bytes;
+            if (img_str.rfind("data:", 0) == 0) {
+              bytes = img::from_data_url(img_str);
+            } else if (fs::exists(img_str)) {
+              std::ifstream ifs(img_str, std::ios::binary);
+              bytes.assign(std::istreambuf_iterator<char>(ifs), std::istreambuf_iterator<char>());
+            } else {
+              bytes = img::base64_decode(img_str);
+            }
+            img::ImageRGB rgb = img::decode(bytes);
+            int n_tok = 0, gw = 0, gh = 0;
+            img_embs.push_back(vision_->encode(rgb, n_tok, gw, gh));
+            img_prefix.push_back(vs);
+            media_rows.push_back(nullptr);
+            media_rpos.insert(media_rpos.end(), {t_pos, t_pos, t_pos});
+            ++t_pos;
+            const float* base = img_embs.back().data();
+            const int dim = vision_->n_out;
+            for (int r = 0; r < gh; ++r) {
+              for (int c = 0; c < gw; ++c) {
+                int idx = r * gw + c;
+                img_prefix.push_back(pad);
+                media_rows.push_back(base + static_cast<size_t>(idx) * dim);
+                media_rpos.insert(media_rpos.end(), {t_pos, t_pos + r, t_pos + c});
+              }
+            }
+            t_pos += std::max(gw, gh);
+            img_prefix.push_back(ve);
+            media_rows.push_back(nullptr);
+            media_rpos.insert(media_rpos.end(), {t_pos, t_pos, t_pos});
+            ++t_pos;
+          }
+          // Prepend vision tokens after BOS (if any) and append text rpos
+          size_t insert_at = (vocab_->bos >= 0 && !prompt_ids.empty() && prompt_ids[0] == vocab_->bos) ? 1 : 0;
+          prompt_ids.insert(prompt_ids.begin() + insert_at, img_prefix.begin(), img_prefix.end());
+          // Align media_rows and media_rpos to full prompt_ids
+          std::vector<const float*> full_rows(prompt_ids.size(), nullptr);
+          std::vector<int> full_rpos(prompt_ids.size() * 3, 0);
+          for (size_t i = 0; i < insert_at; ++i) {
+            full_rpos[3 * i] = full_rpos[3 * i + 1] = full_rpos[3 * i + 2] = static_cast<int>(i);
+          }
+          for (size_t i = 0; i < img_prefix.size(); ++i) {
+            full_rows[insert_at + i] = media_rows[i];
+            full_rpos[3 * (insert_at + i)] = media_rpos[3 * i] + static_cast<int>(insert_at);
+            full_rpos[3 * (insert_at + i) + 1] = media_rpos[3 * i + 1] + static_cast<int>(insert_at);
+            full_rpos[3 * (insert_at + i) + 2] = media_rpos[3 * i + 2] + static_cast<int>(insert_at);
+          }
+          int text_pos = t_pos + static_cast<int>(insert_at);
+          for (size_t i = insert_at + img_prefix.size(); i < prompt_ids.size(); ++i, ++text_pos) {
+            full_rpos[3 * i] = full_rpos[3 * i + 1] = full_rpos[3 * i + 2] = text_pos;
+          }
+          media_rows = std::move(full_rows);
+          media_rpos = std::move(full_rpos);
+          out_prompt_tokens = static_cast<int>(prompt_ids.size());
+          has_images = true;
+        }
+      }
+
+      // Exact-prefix KV cache reuse across multi-turn conversations (text-only)
       const bool can_reuse =
+          !has_images &&
           !cached_ids_.empty() &&
           engine_->pos == static_cast<int>(cached_ids_.size()) &&
           prompt_ids.size() > cached_ids_.size() &&
@@ -523,6 +684,9 @@ class InferZeroService final : public backend::Backend::Service {
       } else {
         engine_->reset();
         cached_ids_.clear();
+        if (has_images) {
+          engine_->set_media(prompt_ids.data(), prompt_ids.size(), &media_rows, &media_rpos);
+        }
         logits = &engine_->forward(prompt_ids.data(), static_cast<int>(prompt_ids.size()));
       }
       const auto t_gen_start = std::chrono::steady_clock::now();
@@ -625,6 +789,10 @@ class InferZeroService final : public backend::Backend::Service {
   std::mutex mu_;
   std::unique_ptr<Vocab> vocab_;
   std::unique_ptr<Engine> engine_;
+  std::unique_ptr<VisionQwen3VL> vision_;
+  std::unique_ptr<whisper::Model> whisper_model_;
+  std::unique_ptr<WhisperEngine> whisper_engine_;
+  std::unique_ptr<whisper::Transcriber> whisper_transcriber_;
   std::set<int> stop_ids_;
   std::vector<int> cached_ids_;
 };
