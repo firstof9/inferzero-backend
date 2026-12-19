@@ -2,6 +2,7 @@
 #include "src/full_speed.h"
 #include "zero/engine.h"
 #include "src/tokenizer.h"
+#include "src/chat.h"
 #include "tools/sampler.h"
 
 #include "backend.pb.h"
@@ -9,8 +10,10 @@
 
 #include <grpcpp/grpcpp.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -20,6 +23,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -40,21 +44,84 @@ static fs::path executable_dir(const char* argv0) {
   return fs::current_path(ec);
 }
 
-static std::string build_prompt_from_request(const backend::PredictOptions& req) {
+static std::string build_prompt_from_request(const backend::PredictOptions& req,
+                                             const Engine& eng,
+                                             Json& out_tools) {
+  out_tools = Json::array();
+  if (!req.tools().empty()) {
+    Json parsed;
+    if (Json::try_parse(req.tools(), parsed) && parsed.is_array()) {
+      out_tools = std::move(parsed);
+    }
+  }
   if (req.messages_size() == 0) {
     return req.prompt();
   }
-  // ChatML format (standard for Qwen3.5/3.6/3.8 and compatible models)
-  std::string out;
+
+  Json messages = Json::array();
   for (const auto& m : req.messages()) {
-    out += "<|im_start|>";
-    out += m.role();
-    out += "\n";
-    out += m.content();
-    out += "<|im_end|>\n";
+    Json entry = Json::object();
+    entry.set("role", m.role());
+    entry.set("content", m.content());
+    if (!m.name().empty()) entry.set("name", m.name());
+    if (!m.tool_call_id().empty()) entry.set("tool_call_id", m.tool_call_id());
+    if (!m.reasoning_content().empty()) entry.set("reasoning_content", m.reasoning_content());
+    if (!m.tool_calls().empty()) {
+      Json tc;
+      if (Json::try_parse(m.tool_calls(), tc)) entry.set("tool_calls", std::move(tc));
+    }
+    messages.push(std::move(entry));
   }
-  out += "<|im_start|>assistant\n";
-  return out;
+
+  ChatOptions opt;
+  opt.add_generation_prompt = true;
+  opt.enable_thinking = true;
+  if (eng.hp.qwen4) {
+    return render_qwen4(messages, out_tools, opt);
+  }
+  return render(messages, out_tools, opt, false);
+}
+
+static std::string build_token_logprobs_json(const std::vector<float>& logits, int chosen_id,
+                                             const Vocab& vocab, int top_k) {
+  if (logits.empty() || top_k <= 0) return {};
+  const size_t V = logits.size();
+  float max_l = logits[0];
+  for (size_t i = 1; i < V; ++i) {
+    if (logits[i] > max_l) max_l = logits[i];
+  }
+  double sum_exp = 0.0;
+  for (size_t i = 0; i < V; ++i) {
+    sum_exp += std::exp(static_cast<double>(logits[i] - max_l));
+  }
+  const double log_z = static_cast<double>(max_l) + std::log(sum_exp);
+  const double chosen_lp = (chosen_id >= 0 && static_cast<size_t>(chosen_id) < V)
+                               ? (static_cast<double>(logits[chosen_id]) - log_z)
+                               : 0.0;
+
+  const size_t k = std::min(static_cast<size_t>(top_k), V);
+  std::vector<std::pair<float, int>> top;
+  top.reserve(V);
+  for (size_t i = 0; i < V; ++i) top.emplace_back(logits[i], static_cast<int>(i));
+  std::partial_sort(top.begin(), top.begin() + k, top.end(),
+                    [](const auto& a, const auto& b) { return a.first > b.first; });
+
+  Json top_arr = Json::array();
+  for (size_t i = 0; i < k; ++i) {
+    Json t = Json::object();
+    t.set("token", vocab.piece(top[i].second));
+    t.set("logprob", static_cast<double>(top[i].first) - log_z);
+    top_arr.push(std::move(t));
+  }
+  Json item = Json::object();
+  item.set("token", vocab.piece(chosen_id));
+  item.set("logprob", chosen_lp);
+  item.set("top_logprobs", std::move(top_arr));
+  Json content = Json::array();
+  content.push(std::move(item));
+  Json root = Json::object();
+  root.set("content", std::move(content));
+  return root.dump();
 }
 
 class InferZeroService final : public backend::Backend::Service {
@@ -242,6 +309,7 @@ class InferZeroService final : public backend::Backend::Service {
                        backend::Reply* reply) override {
     std::string full_content;
     std::string full_reasoning;
+    std::vector<ToolCall> tool_calls;
     int prompt_tokens = 0;
     int gen_tokens = 0;
     int cached_tokens = 0;
@@ -250,12 +318,12 @@ class InferZeroService final : public backend::Backend::Service {
 
     auto status = run_generation(
         ctx, *req,
-        [&](const std::string& content, const std::string& reasoning) {
+        [&](const std::string& content, const std::string& reasoning, const std::string&) {
           full_content += content;
           full_reasoning += reasoning;
           return true;
         },
-        prompt_tokens, gen_tokens, cached_tokens, prompt_s, gen_s);
+        prompt_tokens, gen_tokens, cached_tokens, prompt_s, gen_s, tool_calls);
 
     if (!status.ok()) return status;
 
@@ -265,16 +333,24 @@ class InferZeroService final : public backend::Backend::Service {
     reply->set_cached_tokens(cached_tokens);
     reply->set_timing_prompt_processing(prompt_s);
     reply->set_timing_token_generation(gen_s);
-    if (!full_content.empty() || !full_reasoning.empty()) {
+    if (!full_content.empty() || !full_reasoning.empty() || !tool_calls.empty()) {
       auto* delta = reply->add_chat_deltas();
       delta->set_content(full_content);
       delta->set_reasoning_content(full_reasoning);
+      for (size_t i = 0; i < tool_calls.size(); ++i) {
+        auto* tc = delta->add_tool_calls();
+        tc->set_index(static_cast<int32_t>(i));
+        tc->set_id("call_" + std::to_string(i));
+        tc->set_name(tool_calls[i].name);
+        tc->set_arguments(tool_calls[i].arguments.dump());
+      }
     }
     return grpc::Status::OK;
   }
 
   grpc::Status PredictStream(grpc::ServerContext* ctx, const backend::PredictOptions* req,
                              grpc::ServerWriter<backend::Reply>* writer) override {
+    std::vector<ToolCall> tool_calls;
     int prompt_tokens = 0;
     int gen_tokens = 0;
     int cached_tokens = 0;
@@ -283,26 +359,39 @@ class InferZeroService final : public backend::Backend::Service {
 
     auto status = run_generation(
         ctx, *req,
-        [&](const std::string& content, const std::string& reasoning) {
-          if (content.empty() && reasoning.empty()) return true;
+        [&](const std::string& content, const std::string& reasoning, const std::string& lp_json) {
+          if (content.empty() && reasoning.empty() && lp_json.empty()) return true;
           backend::Reply chunk;
           chunk.set_message(content);
-          auto* delta = chunk.add_chat_deltas();
-          delta->set_content(content);
-          delta->set_reasoning_content(reasoning);
+          if (!lp_json.empty()) chunk.set_logprobs(lp_json);
+          if (!content.empty() || !reasoning.empty()) {
+            auto* delta = chunk.add_chat_deltas();
+            delta->set_content(content);
+            delta->set_reasoning_content(reasoning);
+          }
           return writer->Write(chunk);
         },
-        prompt_tokens, gen_tokens, cached_tokens, prompt_s, gen_s);
+        prompt_tokens, gen_tokens, cached_tokens, prompt_s, gen_s, tool_calls);
 
     if (!status.ok()) return status;
 
-    // Final usage & timing summary chunk
+    // Emit parsed tool calls + final usage & timing summary chunk
     backend::Reply final_chunk;
     final_chunk.set_tokens(gen_tokens);
     final_chunk.set_prompt_tokens(prompt_tokens);
     final_chunk.set_cached_tokens(cached_tokens);
     final_chunk.set_timing_prompt_processing(prompt_s);
     final_chunk.set_timing_token_generation(gen_s);
+    if (!tool_calls.empty()) {
+      auto* delta = final_chunk.add_chat_deltas();
+      for (size_t i = 0; i < tool_calls.size(); ++i) {
+        auto* tc = delta->add_tool_calls();
+        tc->set_index(static_cast<int32_t>(i));
+        tc->set_id("call_" + std::to_string(i));
+        tc->set_name(tool_calls[i].name);
+        tc->set_arguments(tool_calls[i].arguments.dump());
+      }
+    }
     writer->Write(final_chunk);
     return grpc::Status::OK;
   }
@@ -334,13 +423,15 @@ class InferZeroService final : public backend::Backend::Service {
   template <typename EmitFn>
   grpc::Status run_generation(grpc::ServerContext* ctx, const backend::PredictOptions& req,
                               EmitFn&& emit, int& out_prompt_tokens, int& out_gen_tokens,
-                              int& out_cached_tokens, double& out_prompt_s, double& out_gen_s) {
+                              int& out_cached_tokens, double& out_prompt_s, double& out_gen_s,
+                              std::vector<ToolCall>& out_tool_calls) {
     std::lock_guard<std::mutex> lock(mu_);
     if (!engine_ || !vocab_) {
       return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION, "No model is loaded");
     }
 
-    const std::string prompt = build_prompt_from_request(req);
+    Json tools_json;
+    const std::string prompt = build_prompt_from_request(req, *engine_, tools_json);
     std::vector<int> prompt_ids = vocab_->encode(prompt);
     if (vocab_->bos >= 0 && (prompt_ids.empty() || prompt_ids[0] != vocab_->bos)) {
       prompt_ids.insert(prompt_ids.begin(), vocab_->bos);
@@ -354,6 +445,7 @@ class InferZeroService final : public backend::Backend::Service {
     out_cached_tokens = 0;
     out_prompt_s = 0.0;
     out_gen_s = 0.0;
+    out_tool_calls.clear();
 
     SamplingParams sp;
     if (req.temperature() > 0.0f) sp.temperature = req.temperature();
@@ -370,7 +462,46 @@ class InferZeroService final : public backend::Backend::Service {
     }
     Sampler sampler(sp);
 
-    const int max_tokens = req.tokens() > 0 ? req.tokens() : 2048;
+    // Optional LogitBias JSON map { "<token_id>": <bias> }
+    std::unordered_map<int, float> logit_bias;
+    if (!req.logitbias().empty()) {
+      Json lb;
+      if (Json::try_parse(req.logitbias(), lb) && lb.is_object()) {
+        for (const auto& kv : lb.obj) {
+          try {
+            int tid = std::stoi(kv.first);
+            if (kv.second.is_number()) logit_bias[tid] = static_cast<float>(kv.second.as_double());
+          } catch (...) {
+          }
+        }
+      }
+    }
+    const int top_lp = req.toplogprobs() > 0 ? req.toplogprobs() : req.logprobs();
+
+    auto sample_with_bias = [&](const std::vector<float>& raw, const std::vector<int>& rec,
+                                std::string& lp_out) -> int {
+      const std::vector<float>* src = &raw;
+      std::vector<float> biased;
+      if (!logit_bias.empty()) {
+        biased = raw;
+        for (const auto& kv : logit_bias) {
+          if (kv.first >= 0 && static_cast<size_t>(kv.first) < biased.size()) {
+            biased[kv.first] += kv.second;
+          }
+        }
+        src = &biased;
+      }
+      int tok = sampler.sample(*src, rec);
+      if (top_lp > 0) {
+        lp_out = build_token_logprobs_json(*src, tok, *vocab_, top_lp);
+      } else {
+        lp_out.clear();
+      }
+      return tok;
+    };
+
+    const int max_tokens =
+        req.tokens() > 0 ? req.tokens() : std::max(1, engine_->ctx - out_prompt_tokens);
     std::vector<std::string> stop_prompts(req.stopprompts().begin(), req.stopprompts().end());
 
     try {
@@ -399,9 +530,10 @@ class InferZeroService final : public backend::Backend::Service {
 
       std::vector<int> recent = prompt_ids;
       std::string acc_text;
+      std::string acc_content;
       bool in_think = false;
 
-      auto emit_token = [&](int tok) -> bool {
+      auto emit_token = [&](int tok, const std::string& lp_json) -> bool {
         if (stop_ids_.count(tok)) return false;
         recent.push_back(tok);
         out_gen_tokens++;
@@ -424,18 +556,20 @@ class InferZeroService final : public backend::Backend::Service {
           in_think = false;
           return true;
         }
-        if (!piece.empty()) {
-          return in_think ? emit(std::string(), piece) : emit(piece, std::string());
+        if (!in_think) acc_content += piece;
+        if (!piece.empty() || !lp_json.empty()) {
+          return in_think ? emit(std::string(), piece, lp_json) : emit(piece, std::string(), lp_json);
         }
         return true;
       };
 
+      std::string lp_json;
       if (engine_->has_mtp) {
         const size_t V = static_cast<size_t>(engine_->hp.n_vocab);
-        int tok = sampler.sample(*logits, recent);
+        int tok = sample_with_bias(*logits, recent, lp_json);
         while (out_gen_tokens < max_tokens) {
           if (ctx && ctx->IsCancelled()) break;
-          if (!emit_token(tok)) break;
+          if (!emit_token(tok, lp_json)) break;
           if (out_gen_tokens >= max_tokens) break;
 
           const std::vector<int> drafts = engine_->mtp_draft(tok, engine_->opt.mtp_drafts, &recent);
@@ -443,14 +577,14 @@ class InferZeroService final : public backend::Backend::Service {
 
           int acc = 0;
           std::vector<float> row0(lv.begin(), lv.begin() + V);
-          int next = sampler.sample(row0, recent);
+          int next = sample_with_bias(row0, recent, lp_json);
           bool stop = false;
           while (acc < static_cast<int>(drafts.size()) && next == drafts[acc]) {
-            if (!emit_token(next)) { stop = true; break; }
+            if (!emit_token(next, lp_json)) { stop = true; break; }
             ++acc;
             if (out_gen_tokens >= max_tokens) { stop = true; break; }
             std::vector<float> row(lv.begin() + acc * V, lv.begin() + (acc + 1) * V);
-            next = sampler.sample(row, recent);
+            next = sample_with_bias(row, recent, lp_json);
           }
           engine_->verify_done(acc);
           if (stop) break;
@@ -459,12 +593,16 @@ class InferZeroService final : public backend::Backend::Service {
       } else {
         for (int step = 0; step < max_tokens; ++step) {
           if (ctx && ctx->IsCancelled()) break;
-          int next_tok = sampler.sample(*logits, recent);
-          if (!emit_token(next_tok)) break;
+          int next_tok = sample_with_bias(*logits, recent, lp_json);
+          if (!emit_token(next_tok, lp_json)) break;
           if (step + 1 < max_tokens) {
             logits = &engine_->forward(&next_tok, 1);
           }
         }
+      }
+
+      if (!tools_json.empty() && !acc_content.empty()) {
+        out_tool_calls = parse_tool_calls(acc_content, tools_json);
       }
 
       out_gen_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_gen_start).count();
