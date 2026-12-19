@@ -6,8 +6,12 @@
   urls:
     - https://github.com/firstof9/inferzero-backend
   tags:
-    - "llm"
+    - "LLM"
+    - "text-to-text"
     - "text-generation"
+    - "vision"
+    - "transcription"
+    - "GPU"
     - "intel"
     - "level-zero"
   uri: "ghcr.io/firstof9/inferzero-backend:main"
@@ -19,8 +23,12 @@
   urls:
     - https://github.com/firstof9/inferzero-backend
   tags:
-    - "llm"
+    - "LLM"
+    - "text-to-text"
     - "text-generation"
+    - "vision"
+    - "transcription"
+    - "GPU"
     - "intel"
     - "level-zero"
     - "cpp"

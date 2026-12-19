@@ -13,8 +13,12 @@
   os: linux
   schemaVersion: 1
   tags:
-    - llm
+    - LLM
+    - text-to-text
     - text-generation
+    - vision
+    - transcription
+    - GPU
     - intel
     - level-zero
   urls:
@@ -35,8 +39,12 @@
   os: linux
   schemaVersion: 1
   tags:
-    - llm
+    - LLM
+    - text-to-text
     - text-generation
+    - vision
+    - transcription
+    - GPU
     - intel
     - level-zero
     - cpp
