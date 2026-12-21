@@ -664,9 +664,10 @@ class InferZeroService final : public backend::Backend::Service {
           int t_pos = 0;
           for (const auto& img_str : req.images()) {
             std::vector<uint8_t> bytes;
+            std::error_code img_ec;
             if (img_str.rfind("data:", 0) == 0) {
               bytes = img::from_data_url(img_str);
-            } else if (fs::exists(img_str)) {
+            } else if (img_str.size() <= 4096 && fs::exists(img_str, img_ec) && !img_ec) {
               std::ifstream ifs(img_str, std::ios::binary);
               bytes.assign(std::istreambuf_iterator<char>(ifs), std::istreambuf_iterator<char>());
             } else {
