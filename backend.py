@@ -347,13 +347,24 @@ class InferZeroBackend(backend_pb2_grpc.BackendServicer):
         img = img.strip()
         if img.startswith(("data:", "http://", "https://")):
             return img
-        p = Path(img)
-        if p.is_file():
-            mime, _ = mimetypes.guess_type(str(p))
-            b64 = base64.b64encode(p.read_bytes()).decode("ascii")
-            return f"data:{mime or 'image/png'};base64,{b64}"
+        if len(img) <= 4096 and "\n" not in img:
+            try:
+                p = Path(img)
+                if p.is_file():
+                    mime, _ = mimetypes.guess_type(str(p))
+                    b64 = base64.b64encode(p.read_bytes()).decode("ascii")
+                    return f"data:{mime or 'image/png'};base64,{b64}"
+            except OSError:
+                pass
         # Assume raw base64 image data
-        return f"data:image/png;base64,{img}"
+        mime = "image/png"
+        if img.startswith("/9j/"):
+            mime = "image/jpeg"
+        elif img.startswith("R0lGOD"):
+            mime = "image/gif"
+        elif img.startswith("UklGR"):
+            mime = "image/webp"
+        return f"data:{mime};base64,{img}"
 
     @staticmethod
     def _format_input_audio(audio: str) -> dict[str, str]:
@@ -362,11 +373,15 @@ class InferZeroBackend(backend_pb2_grpc.BackendServicer):
             header, b64 = audio.split(";base64,", 1)
             fmt = header.split("/")[-1] if "/" in header else "wav"
             return {"data": b64, "format": fmt}
-        p = Path(audio)
-        if p.is_file():
-            fmt = p.suffix.lstrip(".").lower() or "wav"
-            b64 = base64.b64encode(p.read_bytes()).decode("ascii")
-            return {"data": b64, "format": fmt}
+        if len(audio) <= 4096 and "\n" not in audio:
+            try:
+                p = Path(audio)
+                if p.is_file():
+                    fmt = p.suffix.lstrip(".").lower() or "wav"
+                    b64 = base64.b64encode(p.read_bytes()).decode("ascii")
+                    return {"data": b64, "format": fmt}
+            except OSError:
+                pass
         return {"data": audio, "format": "wav"}
 
     def _build_payload(self, request: backend_pb2.PredictOptions, stream: bool) -> tuple[str, dict[str, Any]]:
