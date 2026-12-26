@@ -621,6 +621,8 @@ class InferZeroBackend(backend_pb2_grpc.BackendServicer):
             content_chars = 0
             reasoning_chars = 0
             tool_call_chunks = 0
+            report_progress = bool(request.ReportTokenProgress)
+            progress_tokens = 0
             with req_client.stream("POST", f"{base_url}{endpoint}", json=payload) as resp:
                 if resp.status_code >= 400:
                     body = resp.read().decode("utf-8", errors="replace")
@@ -669,6 +671,9 @@ class InferZeroBackend(backend_pb2_grpc.BackendServicer):
                         content_chars += len(text)
                         reasoning_chars += len(reasoning)
                         tool_call_chunks += len(tool_calls)
+                        completion_tokens = int(usage.get("completion_tokens") or 0)
+                        if report_progress and (text or reasoning or tool_calls):
+                            progress_tokens += 1
                         chat_deltas = []
                         if text or reasoning or tool_calls:
                             chat_deltas.append(
@@ -680,13 +685,14 @@ class InferZeroBackend(backend_pb2_grpc.BackendServicer):
                             )
                         yield backend_pb2.Reply(
                             message=text.encode("utf-8"),
-                            tokens=int(usage.get("completion_tokens") or 0),
+                            tokens=completion_tokens,
                             prompt_tokens=int(usage.get("prompt_tokens") or 0),
                             timing_prompt_processing=float(timings.get("prompt_ms") or 0.0) / 1000.0,
                             timing_token_generation=float(timings.get("predicted_ms") or 0.0) / 1000.0,
                             cached_tokens=cached_tokens,
                             logprobs=logprobs_bytes,
                             chat_deltas=chat_deltas,
+                            progress_tokens=progress_tokens if (report_progress and not completion_tokens) else 0,
                         )
             logger.info(
                 "PredictStream finished (chunks=%d, content_chars=%d, reasoning_chars=%d, tool_call_chunks=%d, cancelled=%s)",
