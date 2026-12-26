@@ -455,12 +455,23 @@ class InferZeroService final : public backend::Backend::Service {
     double prompt_s = 0.0;
     double gen_s = 0.0;
 
+    const bool report_progress = req->reporttokenprogress();
+    int progress_tokens = 0;
+
     auto status = run_generation(
         ctx, *req,
         [&](const std::string& content, const std::string& reasoning, const std::string& lp_json) {
-          if (content.empty() && reasoning.empty() && lp_json.empty()) return true;
+          if (report_progress) ++progress_tokens;
+          if (content.empty() && reasoning.empty() && lp_json.empty()) {
+            if (!report_progress) return true;
+            backend::Reply progress_chunk;
+            progress_chunk.set_progress_tokens(progress_tokens);
+            progress_chunk.set_progress_only(true);
+            return writer->Write(progress_chunk);
+          }
           backend::Reply chunk;
           chunk.set_message(content);
+          if (report_progress) chunk.set_progress_tokens(progress_tokens);
           if (!lp_json.empty()) chunk.set_logprobs(lp_json);
           if (!content.empty() || !reasoning.empty()) {
             auto* delta = chunk.add_chat_deltas();
