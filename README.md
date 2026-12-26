@@ -169,6 +169,8 @@ options:
 
 * `--slots 1`: Keeps maximum VRAM for the GPU expert cache within the B50's ~14.6 GiB usable budget (add `--no-mmproj` if text-only to reclaim ~1+ GiB for additional expert slots; if using `--slots 2`, cap `context_size` to `65536`–`131072`).
 * **Leave `ARC_REPLAY` off (default):** Benchmarks in [#124](https://github.com/rizagp/inferzero/issues/124) showed command-list replay was ~5% slower on the B50 (`28.3` vs `30.0` tok/s), so upstream disabled it by default. Do not set `ARC_REPLAY=1` or `ARC_GEMM_SHARED=1`.
+* **Optional prompt-prefill switches (UD-IQ2_XXS / all experts resident):** Setting `ARC_MOE_SEG=1`, `ARC_HC_UPMIX=16`, and `ARC_MOE_WY=4` together improved prompt speed by **+7.0% at 4K** and **+9.7% at 16K** in fast mode (**+2.9% at 4K** in default mode) with identical logits (`ARC_MOE_SEG=1` uses 48–143 MiB extra VRAM). Upstream is evaluating these as B-series defaults.
+* **Vision & speech encoder notes:** For Gemma 4 vision encoders (which default to non-XMX f16), upstream is testing `ARC_VIT_XMX=1` and `ARC_VIT_ATTN_XMX=1` to speed up ~1,100-token image encodes. Qwen3-ASR 1.7B Q8_0 baseline on B50: ~342–359 ms encode, ~314 ms prompt, ~2.26 s decode (50.5 s audio, 3.65 GiB VRAM).
 * **Automatic B50 optimizations:** `inferzero` automatically enables 16-lane XMX prompt GEMMs with 2D block loads, XMX flash attention (`attn_fx`), copy-engine expert transfers, and unbuffered RAM-tier MoE streaming (`ARC_XBUF=1`).
 
 ## CLI Flags
